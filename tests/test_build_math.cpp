@@ -3,6 +3,8 @@
 
 #include "test_harness.h"
 
+#include <cmath>
+
 #include "build_math.h"
 #include "chase_gen.h"
 #include "panel_state.h"
@@ -174,7 +176,72 @@ TEST(the_preview_envelope_matches_the_builders)
         const float preview = chase_gen::ScatterHitEnvelope(
             (float)p, 5.5f, (float)period, t);
         const double builder = WrappedEnvelope(5.5, p, period,
-                                               t.attack, t.duration, t.hold);
+                                               t.attack, t.duration, t.hold,
+                                               chase_gen::OpacityEase(t));
         CHECK_NEAR(preview, builder, 1e-4);
+    }
+}
+
+// ---- The hit curve is never cut short --------------------------------
+
+// Each preset plays its whole curve: 0 at the start, 1 exactly at the
+// peak, back to 0 exactly at the end, never outside [0,1], and it
+// gets there smoothly — no frame-to-frame drop bigger than the steepest
+// step the preset itself takes.
+TEST(every_preset_plays_its_whole_curve)
+{
+    for (int i = 0; i < chase_gen::kHitPresetCount; ++i) {
+        ChaseTiming t;
+        chase_gen::ApplyHitPreset(t, i);
+        const build_math::HitEase e = chase_gen::OpacityEase(t);
+        CHECK_NEAR(build_math::HitValue(0.0, t.attack, t.duration, 0.0, e), 0.0, 1e-9);
+        CHECK_NEAR(build_math::HitValue(t.attack, t.attack, t.duration, 0.0, e), 1.0, 1e-6);
+        CHECK_NEAR(build_math::HitValue(t.duration - 1e-6, t.attack, t.duration, 0.0, e), 0.0, 1e-4);
+        double prev = 1.0;
+        for (double f = t.attack; f <= t.duration; f += 0.25) {
+            const double v = build_math::HitValue(f, t.attack, t.duration, 0.0, e);
+            CHECK(v >= -1e-9 && v <= 1.0 + 1e-9);
+            CHECK(v <= prev + 1e-9);                // the fall only falls
+            prev = v;
+        }
+    }
+}
+
+// THE snap: a light fired again before its previous hit has finished.
+// The old envelope wrapped one hit on the gap and threw the rest of the
+// fall away, dropping to 0 mid-fade. Now the earlier hit keeps playing
+// under the new one: the value never falls below what either hit alone
+// would give.
+TEST(refiring_faster_than_the_hit_never_cuts_the_fall)
+{
+    ChaseTiming t;
+    chase_gen::ApplyHitPreset(t, 3);                 // Hit 90
+    const build_math::HitEase e = chase_gen::OpacityEase(t);
+    const double gap = 30.0;                         // 3 Step: 3 x 10 f
+    for (double f = 0.0; f < 300.0; f += 0.5) {
+        const double v = WrappedEnvelope(0.0, f, gap, t.attack, t.duration,
+                                         0.0, e);
+        // The firing 2 gaps back is 60 f into its 90 f hit — still lit.
+        const double local = std::fmod(f, gap) + 2.0 * gap;
+        const double older = build_math::HitValue(local, t.attack,
+                                                  t.duration, 0.0, e);
+        CHECK(v + 1e-9 >= older);
+    }
+}
+
+// When the hit fits the gap, overlap changes nothing: one firing at a
+// time, exactly the preset.
+TEST(a_hit_shorter_than_its_gap_is_just_the_preset)
+{
+    ChaseTiming t;
+    chase_gen::ApplyHitPreset(t, 1);                 // Hit 30
+    const build_math::HitEase e = chase_gen::OpacityEase(t);
+    for (double f = 0.0; f < 100.0; f += 0.5) {
+        const double v = WrappedEnvelope(10.0, f, 100.0, t.attack,
+                                         t.duration, 0.0, e);
+        double local = std::fmod(f - 10.0, 100.0);
+        if (local < 0.0) local += 100.0;
+        CHECK_NEAR(v, build_math::HitValue(local, t.attack, t.duration,
+                                           0.0, e), 1e-12);
     }
 }

@@ -26,54 +26,43 @@ float ScatterHitEnvelope(float playhead, float start, float loop_frames,
 // Total hit length = duration + hold. Returns 0 outside the hit.
 float StageEnvelope(int stage_idx, float playhead, const ChaseTiming& t)
 {
-    const float hold = std::max(0.f, t.hold);
-    const float total = t.duration + hold;
+    // Same eased curve the builder bakes (the preview carries one
+    // envelope, so it uses the opacity ease for both properties).
     const float stage_start = stage_idx * t.step_duration;
-    const float local_t = playhead - stage_start;
-    if (local_t < 0.f || local_t >= total) return 0.f;
-    const float att = std::max(0.001f, std::min(t.attack, t.duration - 0.001f));
-    if (local_t < att) return local_t / att;                 // rising
-    if (local_t < att + hold) return 1.f;                    // holding
-    const float fall_len = std::max(0.001f, t.duration - att);
-    return (total - local_t) / fall_len;                     // falling
+    return static_cast<float>(build_math::HitValue(
+        playhead - stage_start, t.attack, t.duration, t.hold,
+        OpacityEase(t)));
 }
 
-// Total chase duration in frames: when the last stage's release ends.
+// Total chase duration in frames: when the last stage's release ends
+// (hold included, so the last light finishes its fade inside the comp).
 float ChaseTotalDuration(const Chase& chase)
 {
     if (chase.stages.empty()) return 0.f;
-    return (chase.stages.size() - 1) * chase.timing.step_duration + chase.timing.duration;
+    const float hold = chase.timing.hold > 0.f ? chase.timing.hold : 0.f;
+    return (chase.stages.size() - 1) * chase.timing.step_duration
+           + chase.timing.duration + hold;
 }
 
-// Per-stage envelope honoring loop-mode. In loop-mode (animation
-// source) stages are evenly spaced across the seamless loop and the
-// envelope wraps â€” no from-black ramp at t=0. `loop_frames <= 0`
-// falls back to the legacy shift-in-time triangle (still images).
-float ChaseStageEnvelopeAt(const Chase& chase, size_t si, float playhead,
-                           int loop_frames)
+// Per-stage envelope honoring loop-mode, on a given ease. In loop-mode
+// (animation source) stages are evenly spaced across each cycle and a
+// light fires every cycle; a firing that starts before the previous
+// one has finished overlaps it rather than cutting it (WrappedEnvelope).
+// `loop_frames <= 0` = one-shot sweep (still images).
+static float StageEnvAt(const Chase& chase, size_t si, float playhead,
+                        int loop_frames, build_math::HitEase ease)
 {
+    const ChaseTiming& t = chase.timing;
     const size_t n = chase.stages.size();
     if (loop_frames > 0 && n > 0) {
         // `loop_cycles` repeats the chase pattern INSIDE the comp
-        // loop (the inverse of loop_multiple, which makes the comp
-        // longer). Cycles=2 = chase sweeps twice per loop. We
-        // implement it by wrapping the envelope with a shorter
-        // period = loop_frames / cycles â€” the triangle then tiles
-        // `cycles` times automatically across [0, loop_frames).
+        // loop. FRACTIONAL period — must match the builder's
+        // `loopL / cycles` exactly, or the preview starts a new cycle
+        // a few frames before the real loop boundary.
         const int cy = chase.loop_cycles < 1 ? 1 : chase.loop_cycles;
-        // FRACTIONAL period â€” must match the builder's
-        // `loopL / cycles` (double) exactly. Integer truncation here
-        // (e.g. 179/8 = 22 instead of 22.375) would make the envelope
-        // wrap on a SHORTER period than the actual loop, causing the
-        // preview to visibly start a new cycle a few frames before
-        // the loop boundary (the "chase starts from left at frame
-        // 176-177 then black at 178" jitter).
         const float period = static_cast<float>(loop_frames) /
                              static_cast<float>(cy);
-        // Master offset shifts every stage's start time by the same
-        // amount inside the period. Wrap is handled by
-        // ScatterHitEnvelope's fmod, so order + cycle behavior is
-        // preserved automatically.
+        // Master offset shifts every stage's firing inside the period.
         float off = static_cast<float>(chase.loop_offset);
         if (period > 0.f) {
             off = std::fmod(off, period);
@@ -81,27 +70,60 @@ float ChaseStageEnvelopeAt(const Chase& chase, size_t si, float playhead,
         } else {
             off = 0.f;
         }
-        // Stages evenly spaced across the FULL cycle period.
-        // step = period / n = loop_frames / (n * cycles) â€” the
-        // distance between consecutive hits anywhere in the loop.
-        // With env_d <= step the chase has "no tail" (each hit ends
-        // before the next starts); with env_d > step hits overlap.
-        // Either is a valid user choice â€” we just expose evenly-
-        // spaced phases and let env_d control hit shape.
-        //
-        // Seamless loop is GUARANTEED by env_at's periodicity (with
-        // period * cycles == loop_frames exactly), so frame
-        // loop_frames-1 naturally flows into frame 0 of the next
-        // iteration just like any other 1-frame transition. We
-        // explicitly do NOT pin frame loop_frames-1 to env(0): that
-        // would make AE play two consecutive frames with the same
-        // value â€” a 2-frame freeze every loop iteration. The
-        // natural-period sampling IS the seamless behavior.
+        // Stages evenly spaced across the full cycle period. Seamless
+        // looping comes from the envelope's periodicity alone — do
+        // NOT pin the last frame to the first (a 2-frame freeze).
         const float step = period / static_cast<float>(n);
         const float phase = static_cast<float>(si) * step + off;
-        return ScatterHitEnvelope(playhead, phase, period, chase.timing);
+        return static_cast<float>(build_math::WrappedEnvelope(
+            phase, playhead, period, t.attack, t.duration, t.hold, ease));
     }
-    return StageEnvelope(static_cast<int>(si), playhead, chase.timing);
+    return static_cast<float>(build_math::HitValue(
+        playhead - static_cast<float>(si) * t.step_duration,
+        t.attack, t.duration, t.hold, ease));
+}
+
+float ChaseStageEnvelopeAt(const Chase& chase, size_t si, float playhead,
+                           int loop_frames)
+{
+    return StageEnvAt(chase, si, playhead, loop_frames,
+                      OpacityEase(chase.timing));
+}
+
+// Envelope values -> what the build keys on the layer.
+static bool LookFromEnvelopes(const ChaseTiming& t, float env_op,
+                              float env_gm, float& opacity, float& gamma)
+{
+    float op_pk = t.opacity_peak;
+    float op_fl = t.opacity_floor;
+    if (op_fl < 0.f) op_fl = 0.f;
+    if (op_fl > op_pk) op_fl = op_pk;
+    opacity = (op_fl + (op_pk - op_fl) * env_op) / 100.f;
+    gamma   = t.gamma_baseline + (t.gamma_peak - t.gamma_baseline) * env_gm;
+    return opacity > 0.f;
+}
+
+bool ChaseStageLookAt(const Chase& chase, size_t si, float playhead,
+                      int loop_frames, float& opacity, float& gamma)
+{
+    const float e_op = StageEnvAt(chase, si, playhead, loop_frames,
+                                  OpacityEase(chase.timing));
+    const float e_gm = StageEnvAt(chase, si, playhead, loop_frames,
+                                  GammaEase(chase.timing));
+    return LookFromEnvelopes(chase.timing, e_op, e_gm, opacity, gamma);
+}
+
+static bool ScatterLookAt(const Chase& chase, float playhead, float start,
+                          float loop_frames, float& opacity, float& gamma)
+{
+    const ChaseTiming& t = chase.timing;
+    const float e_op = static_cast<float>(build_math::WrappedEnvelope(
+        start, playhead, loop_frames, t.attack, t.duration, t.hold,
+        OpacityEase(t)));
+    const float e_gm = static_cast<float>(build_math::WrappedEnvelope(
+        start, playhead, loop_frames, t.attack, t.duration, t.hold,
+        GammaEase(t)));
+    return LookFromEnvelopes(t, e_op, e_gm, opacity, gamma);
 }
 
 // Loop-mode-aware total preview length in frames.
@@ -112,81 +134,61 @@ float ChaseTotalFrames(const Chase& chase, const PanelState& state, float fps)
     return ChaseTotalDuration(chase);
 }
 
-// Lighten-composite weighted contributions, matching the AE build
-// (black solid + Lighten â€” per-channel max, NOT additive). Thumbnails
-// are normalized to each layer's OWN peak so weak lights stay visible
-// in the layer table; that lies about relative brightness, so here we
-// undo it via thumb_peak and renormalize against `shared_peak` (the
-// brightest participating layer). Result: overlapping lights no
-// longer stack to white, and a dim fill reads dimmer than the key â€”
-// as it will in the AE comp. Still an approximation (the real
-// Exposure effect is a per-channel pow, not a linear scale), but
-// close and ~free.
+// Composite exactly as the built comp does (see the header). The
+// thumbnails store sqrt(linear / thumb_peak), so a byte u gives back
+// the EXR's own value u^2 * thumb_peak — absolute, not normalised, as
+// AE sees it. Each light's 256 possible bytes go through its gamma
+// once, into a table, so the per-pixel cost is a lookup and a lerp.
 bool LightenComposite(const std::vector<CompositeContribution>& contribs,
-                      int out_w, int out_h, float shared_peak,
+                      int out_w, int out_h,
                       std::vector<uint8_t>& out_rgba)
 {
     if (out_w <= 0 || out_h <= 0) return false;
     const size_t n = static_cast<size_t>(out_w) * out_h;
-    std::vector<float> acc(n * 3, 0.f);            // linear, Lighten max
-    const float sp = shared_peak > 1e-6f ? shared_peak : 1.f;
+    std::vector<float> acc(n * 3, 0.f);            // the black solid
+    float lut[256];
 
     for (const auto& c : contribs) {
         const LayerInfo* L = c.L;
         if (!L || L->thumb_rgba.empty()) continue;
         if (L->thumb_w <= 0 || L->thumb_h <= 0) continue;
-        if (c.k <= 0.f) continue;
-        // thumb byte = sqrt(linear / thumb_peak) * 255, so
-        // linear / shared_peak = (byte/255)^2 * thumb_peak/shared_peak.
+        if (c.opacity <= 0.f) continue;
+        const float op = c.opacity > 1.f ? 1.f : c.opacity;
         const float lp = L->thumb_peak > 0.f ? L->thumb_peak : 1.f;
-        const float scale = (lp / sp) * c.k;
+        const float inv_g = 1.f / (c.gamma > 0.01f ? c.gamma : 0.01f);
+        for (int u = 0; u < 256; ++u) {
+            const float uf = u * (1.f / 255.f);
+            lut[u] = std::pow(uf * uf * lp, inv_g);   // Exposure gamma
+        }
         const uint8_t* s = L->thumb_rgba.data();
-        // Same-size fast path; otherwise nearest-neighbour resample
-        // into the output canvas. Layers from different sources may
-        // disagree on thumb_w/thumb_h (different scan-time
-        // thumb_max_width, or different EXR aspect ratios). Dropping
-        // those silently was hiding one half of e.g. Center Out
-        // symmetric pairs whose partners lived in another source.
-        // Nearest-neighbor is good enough â€” these are preview
-        // thumbnails (~256 px), and centroids are normalized so the
-        // sources cover the same image region in [0,1].
-        if (L->thumb_w == out_w && L->thumb_h == out_h) {
-            for (size_t i = 0; i < n; ++i) {
+        const int sw = L->thumb_w;
+        const int sh = L->thumb_h;
+        const bool same = (sw == out_w && sh == out_h);
+        // Different-size thumbnails (other sources) resample nearest-
+        // neighbour; centroids are normalised so they cover the same
+        // image region in [0,1].
+        for (int y = 0; y < out_h; ++y) {
+            const int sy = same ? y : (y * sh) / out_h;
+            for (int x = 0; x < out_w; ++x) {
+                const int sx = same ? x : (x * sw) / out_w;
+                const uint8_t* px = s + (static_cast<size_t>(sy) * sw + sx) * 4;
+                float* a = &acc[(static_cast<size_t>(y) * out_w + x) * 3];
                 for (int ch = 0; ch < 3; ++ch) {
-                    const float u = s[i * 4 + ch] * (1.f / 255.f);
-                    const float lin = u * u * scale;
-                    float& a = acc[i * 3 + ch];
-                    if (lin > a) a = lin;          // Lighten
-                }
-            }
-        } else {
-            const int sw = L->thumb_w;
-            const int sh = L->thumb_h;
-            for (int y = 0; y < out_h; ++y) {
-                const int sy = (y * sh) / out_h;
-                for (int x = 0; x < out_w; ++x) {
-                    const int sx = (x * sw) / out_w;
-                    const uint8_t* p = s + (sy * sw + sx) * 4;
-                    const size_t di = static_cast<size_t>(y) * out_w + x;
-                    for (int ch = 0; ch < 3; ++ch) {
-                        const float u = p[ch] * (1.f / 255.f);
-                        const float lin = u * u * scale;
-                        float& a = acc[di * 3 + ch];
-                        if (lin > a) a = lin;      // Lighten
-                    }
+                    // Lighten at the layer's opacity over what's below.
+                    const float v = lut[px[ch]];
+                    if (v > a[ch]) a[ch] += op * (v - a[ch]);
                 }
             }
         }
     }
 
+    // Working space None: values ARE display values, clipped at white.
     out_rgba.assign(n * 4, 0);
     for (size_t i = 0; i < n; ++i) {
         for (int ch = 0; ch < 3; ++ch) {
             float v = acc[i * 3 + ch];
             if (v < 0.f) v = 0.f; else if (v > 1.f) v = 1.f;
-            int q = static_cast<int>(std::sqrt(v) * 255.f + 0.5f);
-            out_rgba[i * 4 + ch] =
-                static_cast<uint8_t>(q < 0 ? 0 : (q > 255 ? 255 : q));
+            out_rgba[i * 4 + ch] = static_cast<uint8_t>(v * 255.f + 0.5f);
         }
         out_rgba[i * 4 + 3] = 255;
     }
@@ -203,17 +205,12 @@ bool BuildChaseComposite(const Chase& chase, const PanelState& state,
                          int& out_w, int& out_h)
 {
     out_w = 0; out_h = 0;
-    // Shared peak over ALL referenced layers (not just active ones)
-    // so brightness doesn't flicker as stages turn on/off.
-    float shared_peak = 0.f;
     for (const auto& stage : chase.stages) {
         for (const auto& ref : stage.members) {
             const LayerInfo* L = FindLayerByRef(state, ref);
-            if (!L) continue;
-            if (out_w == 0 && L->thumb_w > 0 && L->thumb_h > 0) {
+            if (L && out_w == 0 && L->thumb_w > 0 && L->thumb_h > 0) {
                 out_w = L->thumb_w; out_h = L->thumb_h;
             }
-            if (L->thumb_peak > shared_peak) shared_peak = L->thumb_peak;
         }
     }
     if (out_w == 0 || out_h == 0) return false;
@@ -222,24 +219,14 @@ bool BuildChaseComposite(const Chase& chase, const PanelState& state,
         ? ChaseLoopFrames(chase, state, 0.f) : 0;
     std::vector<CompositeContribution> contribs;
     for (size_t si = 0; si < chase.stages.size(); ++si) {
-        float env = ChaseStageEnvelopeAt(chase, si, playhead, loop_frames);
-        float op_pk = chase.timing.opacity_peak;
-        float op_fl = chase.timing.opacity_floor;
-        if (op_fl < 0.f) op_fl = 0.f;
-        if (op_fl > op_pk) op_fl = op_pk;
-        // With a floor, a light at env=0 still sits at the floor, so we
-        // can't skip inactive stages. Keep the fast path when floor=0.
-        if (env <= 0.f && op_fl <= 0.f) continue;
-        const float opacity = (op_fl + (op_pk - op_fl) * env) / 100.f;
-        const float gamma_t = chase.timing.gamma_baseline +
-            (chase.timing.gamma_peak - chase.timing.gamma_baseline) * env;
-        const float k = opacity * gamma_t;
-        if (k <= 0.f) continue;
+        float op = 0.f, gm = 1.f;
+        if (!ChaseStageLookAt(chase, si, playhead, loop_frames, op, gm))
+            continue;
         for (const auto& ref : chase.stages[si].members) {
-            contribs.push_back({ FindLayerByRef(state, ref), k });
+            contribs.push_back({ FindLayerByRef(state, ref), op, gm });
         }
     }
-    return LightenComposite(contribs, out_w, out_h, shared_peak, out_rgba);
+    return LightenComposite(contribs, out_w, out_h, out_rgba);
 }
 
 // Composite an explicit set of layer refs at full strength (no
@@ -253,7 +240,6 @@ bool BuildRefsComposite(const std::vector<LayerRef>& refs,
                         int& out_w, int& out_h)
 {
     out_w = 0; out_h = 0;
-    float shared_peak = 0.f;
     std::vector<CompositeContribution> contribs;
     for (const auto& ref : refs) {
         const LayerInfo* L = FindLayerByRef(state, ref);
@@ -261,11 +247,10 @@ bool BuildRefsComposite(const std::vector<LayerRef>& refs,
         if (out_w == 0 && L->thumb_w > 0 && L->thumb_h > 0) {
             out_w = L->thumb_w; out_h = L->thumb_h;
         }
-        if (L->thumb_peak > shared_peak) shared_peak = L->thumb_peak;
-        contribs.push_back({ L, 1.f });
+        contribs.push_back({ L, 1.f, 1.f });          // a hit's peak
     }
     if (out_w == 0 || out_h == 0) return false;
-    return LightenComposite(contribs, out_w, out_h, shared_peak, out_rgba);
+    return LightenComposite(contribs, out_w, out_h, out_rgba);
 }
 
 // Recompute the chase's stages from its sort + tag filter + the
@@ -683,40 +668,16 @@ namespace {
 bool GatherContributions(const Chase& chase, const PanelState& state,
                          float playhead, float fps,
                          std::vector<CompositeContribution>& contribs,
-                         float& shared_peak, int& nat_w, int& nat_h)
+                         int& nat_w, int& nat_h)
 {
     contribs.clear();
-    shared_peak = 0.f;
     nat_w = 0; nat_h = 0;
 
     auto note = [&](const LayerInfo* L) {
-        if (!L) return;
-        if (nat_w == 0 && L->thumb_w > 0 && L->thumb_h > 0) {
+        if (L && nat_w == 0 && L->thumb_w > 0 && L->thumb_h > 0) {
             nat_w = L->thumb_w;
             nat_h = L->thumb_h;
         }
-        // Shared peak over ALL referenced layers (not just the lit
-        // ones) so brightness doesn't flicker as lights turn on and off.
-        if (L->thumb_peak > shared_peak) shared_peak = L->thumb_peak;
-    };
-
-    // Below this a light cannot move a Lighten max by even one 8-bit
-    // step, so compositing it is pure cost.
-    const float kNegligible = 1.f / 255.f;
-
-    // Envelope value -> the linear multiplier the AE build will apply.
-    auto weight = [&](float env) {
-        float op_pk = chase.timing.opacity_peak;
-        float op_fl = chase.timing.opacity_floor;
-        if (op_fl < 0.f) op_fl = 0.f;
-        if (op_fl > op_pk) op_fl = op_pk;
-        // With a floor, a light at env=0 still sits at the floor, so an
-        // inactive light can't simply be skipped.
-        if (env <= 0.f && op_fl <= 0.f) return 0.f;
-        const float opacity = (op_fl + (op_pk - op_fl) * env) / 100.f;
-        const float gamma_t = chase.timing.gamma_baseline +
-            (chase.timing.gamma_peak - chase.timing.gamma_baseline) * env;
-        return opacity * gamma_t;
     };
 
     if (chase.random_scatter) {
@@ -724,12 +685,11 @@ bool GatherContributions(const Chase& chase, const PanelState& state,
         for (const auto& hit : chase.scatter) note(FindLayerByRef(state, hit.ref));
         if (nat_w == 0 || nat_h == 0) return false;
         for (const auto& hit : chase.scatter) {
-            const float env = ScatterHitEnvelope(playhead, hit.start_frame,
-                                                 static_cast<float>(loop_frames),
-                                                 chase.timing);
-            const float k = weight(env);
-            if (k <= kNegligible) continue;
-            contribs.push_back({ FindLayerByRef(state, hit.ref), k });
+            float op = 0.f, gm = 1.f;
+            if (!ScatterLookAt(chase, playhead, hit.start_frame,
+                               static_cast<float>(loop_frames), op, gm))
+                continue;
+            contribs.push_back({ FindLayerByRef(state, hit.ref), op, gm });
         }
         return true;
     }
@@ -741,11 +701,11 @@ bool GatherContributions(const Chase& chase, const PanelState& state,
     }
     if (nat_w == 0 || nat_h == 0) return false;
     for (size_t si = 0; si < chase.stages.size(); ++si) {
-        const float env = ChaseStageEnvelopeAt(chase, si, playhead, loop_frames);
-        const float k = weight(env);
-        if (k <= kNegligible) continue;
+        float op = 0.f, gm = 1.f;
+        if (!ChaseStageLookAt(chase, si, playhead, loop_frames, op, gm))
+            continue;
         for (const auto& ref : chase.stages[si].members) {
-            contribs.push_back({ FindLayerByRef(state, ref), k });
+            contribs.push_back({ FindLayerByRef(state, ref), op, gm });
         }
     }
     return true;
@@ -779,8 +739,7 @@ ContactSheetLayout BuildContactSheet(const std::vector<Chase>& chases,
     int nat_w = 0, nat_h = 0;
     for (const auto& c : chases) {
         std::vector<CompositeContribution> probe;
-        float peak = 0.f;
-        if (GatherContributions(c, state, 0.f, fps, probe, peak, nat_w, nat_h) &&
+        if (GatherContributions(c, state, 0.f, fps, probe, nat_w, nat_h) &&
             nat_w > 0 && nat_h > 0) {
             break;
         }
@@ -816,29 +775,17 @@ ContactSheetLayout BuildContactSheet(const std::vector<Chase>& chases,
         float playhead = std::fmod(raw, total);
         if (playhead < 0.f) playhead += total;
 
-        float peak = 0.f;
         int cw = 0, chh = 0;
-        if (!GatherContributions(c, state, playhead, fps, contribs, peak,
+        if (!GatherContributions(c, state, playhead, fps, contribs,
                                  cw, chh)) {
             continue;
         }
-        // A cell this size can only show so much. When a saturated
-        // chase lights most of the rig at once, compositing every one
-        // of them costs real milliseconds and changes nothing visible,
-        // so keep the strongest and drop the rest. Full-size previews
-        // and the AE build are untouched by this.
-        const size_t kMaxCellContribs = 16;
-        if (contribs.size() > kMaxCellContribs) {
-            std::partial_sort(contribs.begin(),
-                              contribs.begin() + kMaxCellContribs,
-                              contribs.end(),
-                              [](const CompositeContribution& a,
-                                 const CompositeContribution& b) {
-                                  return a.k > b.k;
-                              });
-            contribs.resize(kMaxCellContribs);
-        }
-        if (!LightenComposite(contribs, lay.cell_w, lay.cell_h, peak, cell)) {
+        // Every lit light, always. This used to keep only the 16
+        // brightest, so on a big rig the lights fading out — the
+        // dimmest — vanished mid-fade: the "snap" in the Review tab
+        // that the built comp never had. The preview must match the
+        // comp 1:1.
+        if (!LightenComposite(contribs, lay.cell_w, lay.cell_h, cell)) {
             continue;
         }
 
@@ -1434,6 +1381,18 @@ int NearestHitPreset(const ChaseTiming& t)
     return best;
 }
 
+build_math::HitEase OpacityEase(const ChaseTiming& t)
+{
+    const HitPreset& p = kHitPresets[NearestHitPreset(t)];
+    return { p.op_in_inf, p.op_out_inf };
+}
+
+build_math::HitEase GammaEase(const ChaseTiming& t)
+{
+    const HitPreset& p = kHitPresets[NearestHitPreset(t)];
+    return { p.gm_in_inf, p.gm_out_inf };
+}
+
 // ===== Fitting the timing =============================================
 
 ChaseTiming FitSweepTiming(int n_stages, int loop_frames, int cycles,
@@ -1522,7 +1481,8 @@ float ScatterHitEnvelope(float playhead, float start, float loop_frames,
     // Delegates to the same implementation the AE builder uses, so a
     // preview and the comp it builds cannot disagree about the shape.
     return static_cast<float>(build_math::WrappedEnvelope(
-        start, playhead, loop_frames, t.attack, t.duration, t.hold));
+        start, playhead, loop_frames, t.attack, t.duration, t.hold,
+        OpacityEase(t)));
 }
 
 // Composite a scatter chase at `playhead` (loop-relative frames).
@@ -1534,37 +1494,23 @@ bool BuildScatterComposite(const Chase& chase, const PanelState& state,
 {
     out_w = 0; out_h = 0;
     const int loop_frames = ChaseLoopFrames(chase, state, fps);
-    float shared_peak = 0.f;
     for (const auto& hit : chase.scatter) {
         const LayerInfo* L = FindLayerByRef(state, hit.ref);
-        if (!L) continue;
-        if (out_w == 0 && L->thumb_w > 0 && L->thumb_h > 0) {
+        if (L && out_w == 0 && L->thumb_w > 0 && L->thumb_h > 0) {
             out_w = L->thumb_w; out_h = L->thumb_h;
         }
-        if (L->thumb_peak > shared_peak) shared_peak = L->thumb_peak;
     }
     if (out_w == 0 || out_h == 0) return false;
 
     std::vector<CompositeContribution> contribs;
     for (const auto& hit : chase.scatter) {
-        const float env = ScatterHitEnvelope(playhead, hit.start_frame,
-                                             static_cast<float>(loop_frames),
-                                             chase.timing);
-        float op_pk = chase.timing.opacity_peak;
-        float op_fl = chase.timing.opacity_floor;
-        if (op_fl < 0.f) op_fl = 0.f;
-        if (op_fl > op_pk) op_fl = op_pk;
-        // With a floor every hit holds the light at >= floor, so don't
-        // skip troughs; Lighten max-combines duplicate floor contribs.
-        if (env <= 0.f && op_fl <= 0.f) continue;
-        const float opacity = (op_fl + (op_pk - op_fl) * env) / 100.f;
-        const float gamma_t = chase.timing.gamma_baseline +
-            (chase.timing.gamma_peak - chase.timing.gamma_baseline) * env;
-        const float k = opacity * gamma_t;
-        if (k <= 0.f) continue;
-        contribs.push_back({ FindLayerByRef(state, hit.ref), k });
+        float op = 0.f, gm = 1.f;
+        if (!ScatterLookAt(chase, playhead, hit.start_frame,
+                           static_cast<float>(loop_frames), op, gm))
+            continue;
+        contribs.push_back({ FindLayerByRef(state, hit.ref), op, gm });
     }
-    return LightenComposite(contribs, out_w, out_h, shared_peak, out_rgba);
+    return LightenComposite(contribs, out_w, out_h, out_rgba);
 }
 
 void ApplyTemplateToChase(Chase& c, int template_idx)

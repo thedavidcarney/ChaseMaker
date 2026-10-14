@@ -338,59 +338,6 @@ A_Err FindEffectStreamByDisplayName(AEGP_SuiteHandler& sp,
     return A_Err_NONE;
 }
 
-// Bake three keyframes (linear-interp by default) on a one-D stream.
-// Times are in layer-local seconds since the layer's start.
-A_Err BakeThreeKeyframes(AEGP_SuiteHandler& sp,
-                         AEGP_StreamRefH stream,
-                         const A_Time& t0, double v0,
-                         const A_Time& t1, double v1,
-                         const A_Time& t2, double v2)
-{
-    if (!stream) return A_Err_GENERIC;
-    AEGP_AddKeyframesInfoH ak = nullptr;
-    A_Err err = sp.KeyframeSuite5()->AEGP_StartAddKeyframes(stream, &ak);
-    if (err || !ak) return err ? err : A_Err_GENERIC;
-
-    auto add_one = [&](const A_Time& t, double v) {
-        A_long idx = 0;
-        sp.KeyframeSuite5()->AEGP_AddKeyframes(ak, AEGP_LTimeMode_LayerTime,
-                                               &t, &idx);
-        AEGP_StreamValue2 val{};
-        val.streamH = stream;
-        val.val.one_d = v;
-        sp.KeyframeSuite5()->AEGP_SetAddKeyframe(ak, idx, &val);
-    };
-    add_one(t0, v0);
-    add_one(t1, v1);
-    add_one(t2, v2);
-    sp.KeyframeSuite5()->AEGP_EndAddKeyframes(TRUE, ak);
-    return A_Err_NONE;
-}
-
-// Bake an arbitrary keyframe list (linear interp) on a 1-D stream.
-// Used for the seamless-loop wrapped envelope, which needs more than
-// three breakpoints once it crosses the loop boundary.
-A_Err BakeKeyframes(AEGP_SuiteHandler& sp,
-                    AEGP_StreamRefH stream,
-                    const std::vector<std::pair<A_Time, double>>& kf)
-{
-    if (!stream || kf.empty()) return A_Err_GENERIC;
-    AEGP_AddKeyframesInfoH ak = nullptr;
-    A_Err err = sp.KeyframeSuite5()->AEGP_StartAddKeyframes(stream, &ak);
-    if (err || !ak) return err ? err : A_Err_GENERIC;
-    for (const auto& p : kf) {
-        A_long idx = 0;
-        sp.KeyframeSuite5()->AEGP_AddKeyframes(ak, AEGP_LTimeMode_LayerTime,
-                                               &p.first, &idx);
-        AEGP_StreamValue2 val{};
-        val.streamH = stream;
-        val.val.one_d = p.second;
-        sp.KeyframeSuite5()->AEGP_SetAddKeyframe(ak, idx, &val);
-    }
-    sp.KeyframeSuite5()->AEGP_EndAddKeyframes(TRUE, ak);
-    return A_Err_NONE;
-}
-
 // Convert "frames at fps" to A_Time. duration_in_seconds = frames/fps.
 // A_Time models that as value/scale with value = frames*fps.den and
 // scale = fps.num — exact rational, no float-to-rational conversion.
@@ -416,6 +363,103 @@ A_Time FramesToATime(double frames, A_Ratio fps)
     t.value = static_cast<A_long>(v.value);
     t.scale = static_cast<A_u_long>(v.scale);
     return t;
+}
+
+// The hit, as Noah's Light Hit presets key it, for each firing in
+// `starts` (layer-time frames, ascending): start key (lo, linear),
+// peak key (hi, eased in and out at speed 0), end key (lo, linear).
+// With a hold the peak splits in two — eased in on the first, eased
+// out of the second, flat between. The curve is NEVER altered to fit
+// the firings: they must not overlap (the caller gives overlapping
+// firings their own layers), and one that ends exactly where the next
+// starts simply shares that key.
+A_Err BakeHits(AEGP_SuiteHandler& sp, AEGP_StreamRefH stream, A_Ratio fps,
+               const std::vector<double>& starts,
+               double attack, double duration, double hold,
+               double lo, double hi, build_math::HitEase ease)
+{
+    if (!stream || starts.empty()) return A_Err_GENERIC;
+    const double held = hold > 0.0 ? hold : 0.0;
+    enum Kind { kLinear, kPeak, kPeakIn, kPeakOut };
+    struct Key { double t; double v; Kind kind; };
+    std::vector<Key> keys;
+    for (double s0 : starts) {
+        keys.push_back({ s0, lo, kLinear });
+        if (held > 1e-4) {
+            keys.push_back({ s0 + attack,        hi, kPeakIn });
+            keys.push_back({ s0 + attack + held, hi, kPeakOut });
+        } else {
+            keys.push_back({ s0 + attack,        hi, kPeak });
+        }
+        keys.push_back({ s0 + duration + held, lo, kLinear });
+    }
+    std::stable_sort(keys.begin(), keys.end(),
+                     [](const Key& a, const Key& b) { return a.t < b.t; });
+    keys.erase(std::unique(keys.begin(), keys.end(),
+                   [](const Key& a, const Key& b) {
+                       return std::fabs(a.t - b.t) < 1e-4;
+                   }),
+               keys.end());
+
+    AEGP_AddKeyframesInfoH ak = nullptr;
+    A_Err err = sp.KeyframeSuite5()->AEGP_StartAddKeyframes(stream, &ak);
+    if (err || !ak) return err ? err : A_Err_GENERIC;
+    for (const Key& k : keys) {
+        const A_Time at = FramesToATime(k.t, fps);
+        A_long idx = 0;
+        sp.KeyframeSuite5()->AEGP_AddKeyframes(ak, AEGP_LTimeMode_LayerTime,
+                                               &at, &idx);
+        AEGP_StreamValue2 val{};
+        val.streamH = stream;
+        val.val.one_d = k.v;
+        sp.KeyframeSuite5()->AEGP_SetAddKeyframe(ak, idx, &val);
+    }
+    sp.KeyframeSuite5()->AEGP_EndAddKeyframes(TRUE, ak);
+
+    // Keys now sit in time order, so key i is keys[i]. Ease the peaks.
+    for (size_t i = 0; i < keys.size(); ++i) {
+        const Kind kd = keys[i].kind;
+        if (kd == kLinear) continue;
+        const AEGP_KeyframeIndex ki = static_cast<AEGP_KeyframeIndex>(i);
+        AEGP_KeyframeEase in_e{}, out_e{};
+        sp.KeyframeSuite5()->AEGP_GetKeyframeTemporalEase(stream, ki, 0,
+                                                          &in_e, &out_e);
+        // AE's default influence is 16.67 — percent, where the .ffx
+        // stores a fraction. Read the scale off it rather than assume.
+        const double scale = (in_e.influenceF > 1.0) ? 100.0 : 1.0;
+        const bool ease_in  = (kd == kPeak || kd == kPeakIn);
+        const bool ease_out = (kd == kPeak || kd == kPeakOut);
+        if (ease_in)  { in_e.speedF  = 0.0; in_e.influenceF  = ease.in_inf  * scale; }
+        if (ease_out) { out_e.speedF = 0.0; out_e.influenceF = ease.out_inf * scale; }
+        sp.KeyframeSuite5()->AEGP_SetKeyframeInterpolation(stream, ki,
+            ease_in  ? AEGP_KeyInterp_BEZIER : AEGP_KeyInterp_LINEAR,
+            ease_out ? AEGP_KeyInterp_BEZIER : AEGP_KeyInterp_LINEAR);
+        sp.KeyframeSuite5()->AEGP_SetKeyframeTemporalEase(stream, ki, 0,
+                                                          &in_e, &out_e);
+    }
+    return A_Err_NONE;
+}
+
+// Split firings (ascending) into the fewest groups in which none
+// overlap — one layer per group. A light fired slower than its hit is
+// one group, the common case; fired faster, the hits overlap and each
+// still plays whole on its own layer, Lighten-combined.
+std::vector<std::vector<double>> SplitOverlappingFirings(
+    const std::vector<double>& starts, double total)
+{
+    std::vector<std::vector<double>> groups;
+    for (double s0 : starts) {
+        bool placed = false;
+        for (auto& g : groups) {
+            if (g.back() + total <= s0 + 1e-4) {
+                g.push_back(s0);
+                placed = true;
+                break;
+            }
+        }
+        if (!placed) groups.push_back({ s0 });
+    }
+    return groups;
 }
 
 // ===== Comp creation ==================================================
@@ -467,13 +511,13 @@ struct BuildContext {
     // sources (e.g. one multilayer EXR + several single-layer
     // extras), and each light's layer must come from ITS source's
     // footage. Looked up by ref.source_id in place_layer /
-    // place_loop_layer; falls back to `exr_footage` if missing.
+    // place_layer; falls back to `exr_footage` if missing.
     std::unordered_map<uint32_t, AEGP_ItemH> footages;
     // Source ids that are self-contained movie clips (one light, no
     // layers). Their footage is imported as a single file (not an
     // all_in_folder sequence) and the build applies NO EXRDemux to
     // their layers — there's nothing to demux. Consulted by
-    // place_layer / place_loop_layer to skip the demux+hash block.
+    // place_layer to skip the demux+hash block.
     std::unordered_set<uint32_t> movie_source_ids;
     // One shared black-solid item per build, sized to the source EXR.
     // Reused as the bottom layer of every chase comp so downstream
@@ -587,8 +631,7 @@ A_Err BuildOneChase(AEGP_SuiteHandler& sp,
             std::llround(chase.loop_seconds * fps_d));
         total_frames = static_cast<float>(lf < 1.0 ? 1.0 : lf);
     } else if (!chase.stages.empty()) {
-        total_frames = (chase.stages.size() - 1) * chase.timing.step_duration
-                       + chase.timing.duration;
+        total_frames = chase_gen::ChaseTotalDuration(chase);
     }
     if (total_frames < 1.f) total_frames = 1.f;
 
@@ -641,24 +684,23 @@ A_Err BuildOneChase(AEGP_SuiteHandler& sp,
         }
     }
 
-    // Per-stage envelope keyframe times (in layer-local frames):
-    //   t0 = 0                       (envelope start, opacity 0, gamma baseline)
-    //   t1 = attack                  (peak, opacity peak%, gamma peak)
-    //   t2 = duration                (envelope end, opacity 0, gamma baseline)
-    const double attack_f   = std::max(0.0, std::min<double>(
-        chase.timing.attack, chase.timing.duration));
+    // The hit curve is the Light Hit preset's and is never altered —
+    // only WHEN each light fires changes. (Clamping attack into a
+    // lowered duration, and wrapping one hit on a gap shorter than it,
+    // both used to cut the fall and snap lights off.)
+    const double attack_f   = std::max(0.0, (double)chase.timing.attack);
     const double duration_f = std::max(1.0, (double)chase.timing.duration);
+    const double hold_f     = chase.timing.hold < 0.f
+                              ? 0.0 : static_cast<double>(chase.timing.hold);
+    const double hit_total  = duration_f + hold_f;
+    const build_math::HitEase op_ease = chase_gen::OpacityEase(chase.timing);
+    const build_math::HitEase gm_ease = chase_gen::GammaEase(chase.timing);
     // Opacity peak + floor (the trough the envelope bottoms out at).
     // floor clamped into [0, peak]. floor == 0 reproduces the legacy
     // full-off trough.
     const double op_peak  = chase.timing.opacity_peak;
     const double op_floor = std::max(0.0,
         std::min<double>(chase.timing.opacity_floor, op_peak));
-    const A_Time t0 = FramesToATime(0.0,        ctx.fps);
-    const A_Time t1 = FramesToATime(attack_f,   ctx.fps);
-    const A_Time t2 = FramesToATime(duration_f, ctx.fps);
-    const A_Time layer_in_pt  = FramesToATime(0.0,        ctx.fps);
-    const A_Time layer_dur    = FramesToATime(duration_f, ctx.fps);
 
     // Exact (no round-bias) frame->A_Time for layer offsets, which
     // can be negative for the seamless-loop wrap. FramesToATime's
@@ -671,15 +713,17 @@ A_Err BuildOneChase(AEGP_SuiteHandler& sp,
         return t;
     };
 
-    // Place one EXR layer for `display_name` at `offset` on the comp
-    // timeline, trimmed to the envelope window, with the opacity +
-    // exposure-gamma envelope baked. Shared by the stage path and the
-    // random-scatter path.
+    // Place one EXR layer for a light at `offset`, spanning layer time
+    // [in_pt, in_pt + dur), with the hit baked once per entry of
+    // `firings` (layer-time frames, non-overlapping). Shared by every
+    // chase type.
     auto place_layer = [&](const std::string& display_name,
                            const std::string& render_name,
                            uint32_t source_id,
-                           const A_Time& offset) {
-        if (display_name.empty()) return;
+                           const A_Time& offset,
+                           const A_Time& in_pt, const A_Time& dur,
+                           const std::vector<double>& firings) {
+        if (display_name.empty() || firings.empty()) return;
         // Pick the FOOTAGE of the light's source (multi-source).
         auto fit = ctx.footages.find(source_id);
         AEGP_ItemH foot = (fit != ctx.footages.end()) ? fit->second
@@ -701,7 +745,7 @@ A_Err BuildOneChase(AEGP_SuiteHandler& sp,
 
         sp.LayerSuite9()->AEGP_SetLayerOffset(layer, &offset);
         sp.LayerSuite9()->AEGP_SetLayerInPointAndDuration(
-            layer, AEGP_LTimeMode_LayerTime, &layer_in_pt, &layer_dur);
+            layer, AEGP_LTimeMode_LayerTime, &in_pt, &dur);
 
         AEGP_LayerTransferMode tm{};
         tm.mode        = PF_Xfer_LIGHTEN;
@@ -714,10 +758,9 @@ A_Err BuildOneChase(AEGP_SuiteHandler& sp,
             sp.StreamSuite6()->AEGP_GetNewLayerStream(
                 ctx.plugin_id, layer, AEGP_LayerStream_OPACITY, &op_stream);
             if (op_stream) {
-                BakeThreeKeyframes(sp, op_stream,
-                                   t0, op_floor,
-                                   t1, op_peak,
-                                   t2, op_floor);
+                BakeHits(sp, op_stream, ctx.fps, firings,
+                         attack_f, duration_f, hold_f,
+                         op_floor, op_peak, op_ease);
                 sp.StreamSuite6()->AEGP_DisposeStream(op_stream);
             }
         }
@@ -755,10 +798,10 @@ A_Err BuildOneChase(AEGP_SuiteHandler& sp,
                     sp, ctx.plugin_id, expo,
                     std::string("Gamma Correction"), &gamma);
                 if (gamma) {
-                    BakeThreeKeyframes(sp, gamma,
-                                       t0, chase.timing.gamma_baseline,
-                                       t1, chase.timing.gamma_peak,
-                                       t2, chase.timing.gamma_baseline);
+                    BakeHits(sp, gamma, ctx.fps, firings,
+                             attack_f, duration_f, hold_f,
+                             chase.timing.gamma_baseline,
+                             chase.timing.gamma_peak, gm_ease);
                     sp.StreamSuite6()->AEGP_DisposeStream(gamma);
                 }
                 sp.EffectSuite5()->AEGP_DisposeEffect(expo);
@@ -766,166 +809,42 @@ A_Err BuildOneChase(AEGP_SuiteHandler& sp,
         }
     };
 
-    // Loop-mode placement: ONE time-locked footage layer per light
-    // spanning the whole comp (offset 0 — the sequence plays its own
-    // frames at the same comp time for every light, keeping the scene
-    // animation in sync). The chase is expressed purely as wrapped
-    // opacity/gamma keyframes whose envelope is periodic with the
-    // loop, so the comp loops seamlessly with no from-black bookends.
-    const double loopL   = static_cast<double>(total_frames);
-    const double env_a   = attack_f;
-    const double env_d   = duration_f;
-    // Cycles tile the chase pattern N times INSIDE the loop. The
-    // envelope wraps on `period = loopL / cycles` so a single phase
-    // produces `cycles` triangle hits per comp automatically.
-    // Scatter loop-mode keeps period = loopL (its hits are already
-    // distributed by the stratified generator; cycles is a templated-
-    // chase concept).
-    const int    cycles  = chase.random_scatter
-                               ? 1
-                               : (chase.loop_cycles < 1 ? 1 : chase.loop_cycles);
-    const double period  = (cycles > 1) ? (loopL / static_cast<double>(cycles))
-                                        : loopL;
-    const double env_hold = chase.timing.hold < 0.f
-        ? 0.0 : static_cast<double>(chase.timing.hold);
-    const double env_total = env_d + env_hold;
-    // Shared with the panel preview (chase_gen::ScatterHitEnvelope also
-    // delegates here) so the comp and the preview cannot drift apart —
-    // they did once, and the preview showed a cycle the comp didn't
-    // have.
-    auto env_at = [env_a, env_d, env_hold, period]
-                  (double phase, double t) -> double {
-        return build_math::WrappedEnvelope(phase, t, period,
-                                           env_a, env_d, env_hold);
+    // One-shot placement (still sources): the layer is shifted to the
+    // firing and trimmed to exactly one whole hit.
+    const A_Time zero_t  = FramesToATime(0.0, ctx.fps);
+    const A_Time hit_dur = FramesToATime(hit_total, ctx.fps);
+    const std::vector<double> one_hit{ 0.0 };
+    auto place_one_shot = [&](const std::string& display_name,
+                              const std::string& render_name,
+                              uint32_t source_id, double start_frame) {
+        place_layer(display_name, render_name, source_id,
+                    offset_at(start_frame), zero_t, hit_dur, one_hit);
     };
 
-    auto place_loop_layer = [&](const std::string& display_name,
-                                const std::string& render_name,
-                                uint32_t source_id,
-                                double phase) {
-        if (display_name.empty()) return;
-        auto fit = ctx.footages.find(source_id);
-        AEGP_ItemH foot = (fit != ctx.footages.end()) ? fit->second
-                                                       : ctx.exr_footage;
-        if (!foot) return;
-        AEGP_LayerH layer = nullptr;
-        if (sp.LayerSuite9()->AEGP_AddLayer(foot, new_comp,
-                                            &layer) || !layer)
-            return;
-        ++ctx.layers_added;
-
-        // Name the timeline layer after the LIGHT (footage source
-        // keeps the filename) so per-light layers are identifiable.
-        {
-            std::vector<A_UTF16Char> u16nm = ToUtf16(display_name);
-            sp.LayerSuite9()->AEGP_SetLayerName(layer, u16nm.data());
+    // Loop-mode placement (animation sources): footage time-locked
+    // (offset 0, spanning the whole comp, so the sequence stays in sync
+    // with the scene) and the light fires at `phase`, then every
+    // `every` frames for as long as the loop runs. Firings that reach
+    // across the loop point are baked at their real times — before 0 or
+    // past the end — so the comp is periodic and loops seamlessly with
+    // no from-black bookends. Overlapping firings go on extra layers.
+    const double loopL = static_cast<double>(total_frames);
+    auto place_looping = [&](const std::string& display_name,
+                             const std::string& render_name,
+                             uint32_t source_id,
+                             double phase, double every) {
+        if (every <= 0.0) every = loopL;
+        // Every firing whose hit touches [0, loopL).
+        double first = std::fmod(phase, every);
+        if (first < 0.0) first += every;
+        while (first > -hit_total) first -= every;
+        std::vector<double> starts;
+        for (double s0 = first + every; s0 < loopL - 1e-4; s0 += every) {
+            if (s0 + hit_total > 1e-4) starts.push_back(s0);
         }
-
-        // Time-locked: offset 0, span the whole comp. No SetLayerOffset
-        // — the footage frame N lands on comp frame N for every light.
-        const A_Time zero = FramesToATime(0.0, ctx.fps);
-        sp.LayerSuite9()->AEGP_SetLayerOffset(layer, &zero);
-        sp.LayerSuite9()->AEGP_SetLayerInPointAndDuration(
-            layer, AEGP_LTimeMode_LayerTime, &zero, &duration);
-
-        AEGP_LayerTransferMode tm{};
-        tm.mode        = PF_Xfer_LIGHTEN;
-        tm.flags       = static_cast<AEGP_TransferFlags>(0);
-        tm.track_matte = AEGP_TrackMatte_NO_TRACK_MATTE;
-        sp.LayerSuite9()->AEGP_SetLayerTransferMode(layer, &tm);
-
-        // Sample the wrapped envelope at every piecewise-linear
-        // corner — window start/peak/end-of-hold/end-of-fall
-        // shifted by k*period for each cycle in the loop, plus ±1
-        // neighbor for wrap. Linear interp between these reproduces
-        // the triangle (with optional hold plateau) exactly.
-        //
-        // Seamless loop comes from env_at's periodicity: cycles *
-        // period == loopL, so env(loopL) == env(0). AE renders frame
-        // loopL-1 with the natural envelope value and frame 0 of the
-        // next iteration with env(0); those values are 1 continuous-
-        // time frame apart, exactly like any other transition. We do
-        // NOT explicitly pin frame loopL-1 to env(0) — that produces
-        // a 2-frame freeze on every loop iteration (the
-        // "duplicate-frame stutter" bug).
-        std::vector<double> ts;
-        ts.push_back(0.0);
-        ts.push_back(loopL);
-        for (int k = -1; k <= cycles; ++k) {
-            // Corners of the envelope shape: start (env=0), peak
-            // attack (env=1), end of hold (env=1, only meaningful
-            // when hold > 0), and end of fall (env=0). Including
-            // both peak corners is what makes the held-at-1
-            // plateau reproduce exactly with linear interpolation.
-            for (double c : { 0.0, env_a, env_a + env_hold, env_total }) {
-                double tc = phase + c + static_cast<double>(k) * period;
-                if (tc > 1e-4 && tc < loopL - 1e-4) ts.push_back(tc);
-            }
-        }
-        std::sort(ts.begin(), ts.end());
-        ts.erase(std::unique(ts.begin(), ts.end(),
-            [](double a, double b){ return std::fabs(a - b) < 1e-4; }),
-            ts.end());
-
-        std::vector<std::pair<A_Time, double>> op_kf, gm_kf;
-        op_kf.reserve(ts.size());
-        gm_kf.reserve(ts.size());
-        for (double tf : ts) {
-            const double e = env_at(phase, tf);
-            const A_Time at = FramesToATime(tf, ctx.fps);
-            op_kf.emplace_back(at, op_floor + (op_peak - op_floor) * e);
-            gm_kf.emplace_back(at, chase.timing.gamma_baseline +
-                (chase.timing.gamma_peak - chase.timing.gamma_baseline) * e);
-        }
-
-        {
-            AEGP_StreamRefH op_stream = nullptr;
-            sp.StreamSuite6()->AEGP_GetNewLayerStream(
-                ctx.plugin_id, layer, AEGP_LayerStream_OPACITY, &op_stream);
-            if (op_stream) {
-                BakeKeyframes(sp, op_stream, op_kf);
-                sp.StreamSuite6()->AEGP_DisposeStream(op_stream);
-            }
-        }
-
-        if (ctx.demux_key != AEGP_InstalledEffectKey_NONE &&
-            !ctx.movie_source_ids.count(source_id)) {
-            AEGP_EffectRefH effect = nullptr;
-            if (!sp.EffectSuite5()->AEGP_ApplyEffect(
-                    ctx.plugin_id, layer, ctx.demux_key, &effect) &&
-                effect)
-            {
-                // Hash the EXR-INTERNAL name — display_name may have
-                // been renamed for the timeline label, but the file
-                // still contains the original layer name and
-                // EXRDemux hashes that at render.
-                const std::string& demux_name =
-                    render_name.empty() ? display_name : render_name;
-                const uint32_t h32 = FNV1a32(demux_name);
-                const double hi = static_cast<double>((h32 >> 16) & 0xFFFF);
-                const double lo = static_cast<double>(h32 & 0xFFFF);
-                SetEffectFloatParam(sp, ctx.plugin_id, effect, 3, hi);
-                SetEffectFloatParam(sp, ctx.plugin_id, effect, 4, lo);
-                sp.EffectSuite5()->AEGP_DisposeEffect(effect);
-            }
-        }
-
-        if (ctx.exposure_key != AEGP_InstalledEffectKey_NONE) {
-            AEGP_EffectRefH expo = nullptr;
-            if (!sp.EffectSuite5()->AEGP_ApplyEffect(
-                    ctx.plugin_id, layer, ctx.exposure_key, &expo) &&
-                expo)
-            {
-                AEGP_StreamRefH gamma = nullptr;
-                FindEffectStreamByDisplayName(
-                    sp, ctx.plugin_id, expo,
-                    std::string("Gamma Correction"), &gamma);
-                if (gamma) {
-                    BakeKeyframes(sp, gamma, gm_kf);
-                    sp.StreamSuite6()->AEGP_DisposeStream(gamma);
-                }
-                sp.EffectSuite5()->AEGP_DisposeEffect(expo);
-            }
+        for (const auto& g : SplitOverlappingFirings(starts, hit_total)) {
+            place_layer(display_name, render_name, source_id,
+                        zero_t, zero_t, duration, g);
         }
     };
 
@@ -954,11 +873,11 @@ A_Err BuildOneChase(AEGP_SuiteHandler& sp,
 
     if (loop_mode) {
         // Animation source: seamless loop of exactly the source
-        // duration. Footage time-locked; the chase IS the wrapped
-        // envelope. Scatter picks phases via the stratified
-        // generator; templated chases space stages evenly over the
-        // loop (step = loop / stageCount, fractional frames fine —
-        // the loop divides the source exactly, which is what matters).
+        // duration. Footage time-locked; the chase is when each light
+        // fires. Scatter picks phases via the stratified generator;
+        // templated chases space stages evenly over each cycle
+        // (fractional frames fine — the loop divides the source
+        // exactly, which is what matters).
         if (chase.random_scatter) {
             Chase local = chase;
             {
@@ -970,19 +889,16 @@ A_Err BuildOneChase(AEGP_SuiteHandler& sp,
                 if (!in_subset(hit.ref)) continue;
                 auto nms = names_of(hit.ref);
                 if (!nms.first.empty())
-                    place_loop_layer(nms.first, nms.second,
-                                     hit.ref.source_id, hit.start_frame);
+                    place_looping(nms.first, nms.second,
+                                  hit.ref.source_id, hit.start_frame, loopL);
             }
         } else {
             const size_t n = chase.stages.size();
-            // Master offset shifts every stage's phase. Stages
-            // spread across [0, period - env_d - 1] within each
-            // cycle so no hit straddles the cycle boundary — env
-            // naturally passes through zero at every cycle edge,
-            // including frame loop_frames - 1, giving a clean loop
-            // wrap. Offset > 0 can push some stages back into
-            // straddle; the explicit loop_frames - 1 keyframe in
-            // place_loop_layer catches that residual case.
+            // Cycles tile the chase pattern N times INSIDE the loop:
+            // each light fires every `period` frames.
+            const int    cycles = chase.loop_cycles < 1 ? 1 : chase.loop_cycles;
+            const double period = loopL / static_cast<double>(cycles);
+            // Master offset shifts every stage's firing.
             int off_i = chase.loop_offset;
             const int per_i = static_cast<int>(period + 0.5);
             if (per_i > 0) {
@@ -992,20 +908,16 @@ A_Err BuildOneChase(AEGP_SuiteHandler& sp,
                 off_i = 0;
             }
             const double off_d = static_cast<double>(off_i);
-            // Stages evenly spaced across the full cycle period.
-            // step = period / n = loop_frames / (n * cycles): the
-            // gap between consecutive hits anywhere in the loop.
-            // env_d <= step → no tail; env_d > step → overlap.
+            // Stages evenly spaced across the cycle period.
             const double step = (n == 0) ? 0.0
                 : period / static_cast<double>(n);
             for (size_t si = 0; si < n; ++si) {
-                const double phase = static_cast<double>(si) * step
-                                     + off_d;
+                const double phase = static_cast<double>(si) * step + off_d;
                 for (const LayerRef& ref : chase.stages[si].members) {
                     if (!in_subset(ref)) continue;
                     auto nms = names_of(ref);
-                    place_loop_layer(nms.first, nms.second,
-                                     ref.source_id, phase);
+                    place_looping(nms.first, nms.second,
+                                  ref.source_id, phase, period);
                 }
             }
         }
@@ -1022,33 +934,29 @@ A_Err BuildOneChase(AEGP_SuiteHandler& sp,
             chase_gen::RegenerateScatter(local, *ctx.state,
                               static_cast<float>(fps_d));
         }
-        // Every hit is a layer at its scattered offset. A hit whose
-        // envelope tail crosses the loop end gets a second copy at
-        // offset-loop so the tail re-enters at the comp start — the
-        // comp then loops seamlessly at `total_frames` (no black
-        // bookends: it's a continuous loop, not a one-shot sweep).
-        const double loop_f = static_cast<double>(total_frames);
+        // Every hit is a whole hit on its own layer. One whose tail
+        // crosses the loop end gets copies a loop earlier so the tail
+        // re-enters at the comp start — the comp loops seamlessly at
+        // `total_frames` (a continuous loop, not a one-shot sweep).
         for (const ScatterHit& hit : local.scatter) {
             if (!in_subset(hit.ref)) continue;
             auto nms = names_of(hit.ref);
             if (nms.first.empty()) continue;
-            place_layer(nms.first, nms.second, hit.ref.source_id,
-                        offset_at(hit.start_frame));
-            if (hit.start_frame + duration_f > loop_f) {
-                place_layer(nms.first, nms.second, hit.ref.source_id,
-                            offset_at(hit.start_frame - loop_f));
+            for (double s0 = hit.start_frame; s0 + hit_total > 1e-4;
+                 s0 -= loopL) {
+                place_one_shot(nms.first, nms.second,
+                               hit.ref.source_id, s0);
             }
         }
     } else {
         for (size_t si = 0; si < chase.stages.size(); ++si) {
             const double stage_start =
                 static_cast<double>(si) * chase.timing.step_duration;
-            const A_Time stage_offset = offset_at(stage_start);
             for (const LayerRef& ref : chase.stages[si].members) {
                 if (!in_subset(ref)) continue;
                 auto nms = names_of(ref);
-                place_layer(nms.first, nms.second,
-                            ref.source_id, stage_offset);
+                place_one_shot(nms.first, nms.second,
+                               ref.source_id, stage_start);
             }
         }
     }

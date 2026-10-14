@@ -527,6 +527,11 @@ ChaseTiming ReadTiming(const JsonValue& v) {
     if (const JsonValue* x = v.find("opacity_floor"))   t.opacity_floor   = x->as_float();
     if (const JsonValue* x = v.find("gamma_peak"))      t.gamma_peak      = x->as_float();
     if (const JsonValue* x = v.find("gamma_baseline")) t.gamma_baseline = x->as_float();
+    // The hit curve is always a Light Hit preset. Older sessions could
+    // hold a hand-set duration/attack (a lowered duration under a long
+    // attack had no fall left and snapped off); load them as the
+    // nearest preset.
+    chase_gen::ApplyHitPreset(t, chase_gen::NearestHitPreset(t));
     return t;
 }
 

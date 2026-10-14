@@ -126,9 +126,11 @@ TEST(stage_envelope_rises_peaks_and_falls)
     t.duration = 10.f; t.attack = 2.f; t.hold = 0.f; t.step_duration = 4.f;
 
     CHECK_NEAR(StageEnvelope(0, 0.f,  t), 0.0, 1e-5);
-    CHECK_NEAR(StageEnvelope(0, 1.f,  t), 0.5, 1e-5);
+    // Eased like the preset: partway up / down, not on the straight line.
+    CHECK(StageEnvelope(0, 1.f, t) > 0.f && StageEnvelope(0, 1.f, t) < 1.f);
     CHECK_NEAR(StageEnvelope(0, 2.f,  t), 1.0, 1e-5);
-    CHECK_NEAR(StageEnvelope(0, 6.f,  t), 0.5, 1e-5);
+    CHECK(StageEnvelope(0, 6.f, t) > 0.f && StageEnvelope(0, 6.f, t) < 1.f);
+    CHECK(StageEnvelope(0, 6.f, t) > StageEnvelope(0, 8.f, t));
     CHECK_NEAR(StageEnvelope(0, 10.f, t), 0.0, 1e-5);   // past the hit
     CHECK_NEAR(StageEnvelope(0, -1.f, t), 0.0, 1e-5);   // before it
 }
@@ -141,7 +143,8 @@ TEST(stage_envelope_hold_holds_the_peak)
     CHECK_NEAR(StageEnvelope(0, 2.f,  t), 1.0, 1e-5);
     CHECK_NEAR(StageEnvelope(0, 4.f,  t), 1.0, 1e-5);   // plateau
     CHECK_NEAR(StageEnvelope(0, 6.f,  t), 1.0, 1e-5);   // plateau ends
-    CHECK_NEAR(StageEnvelope(0, 10.f, t), 0.5, 1e-5);   // falling
+    CHECK(StageEnvelope(0, 10.f, t) > 0.f &&
+          StageEnvelope(0, 10.f, t) < 1.f);              // falling
     CHECK_NEAR(StageEnvelope(0, 14.f, t), 0.0, 1e-5);   // total = dur+hold
 }
 
@@ -162,9 +165,11 @@ TEST(scatter_envelope_wraps_across_the_loop_point)
     // still going at frame 0 of the next iteration.
     CHECK_NEAR(ScatterHitEnvelope(96.f, 96.f, 100.f, t), 0.0,  1e-5);
     CHECK_NEAR(ScatterHitEnvelope(98.f, 96.f, 100.f, t), 1.0,  1e-5);
-    // 6 frames into a 10-frame hit that peaked at 2: (10-6)/8.
-    CHECK_NEAR(ScatterHitEnvelope(2.f,  96.f, 100.f, t), 0.5,  1e-5);
-    CHECK_NEAR(ScatterHitEnvelope(4.f,  96.f, 100.f, t), 0.25, 1e-5);
+    // 6 and 8 frames into a 10-frame hit that peaked at 2: falling.
+    CHECK(ScatterHitEnvelope(2.f, 96.f, 100.f, t) > 0.f);
+    CHECK(ScatterHitEnvelope(2.f, 96.f, 100.f, t) >
+          ScatterHitEnvelope(4.f, 96.f, 100.f, t));
+    CHECK(ScatterHitEnvelope(4.f, 96.f, 100.f, t) > 0.f);
     CHECK_NEAR(ScatterHitEnvelope(6.f,  96.f, 100.f, t), 0.0,  1e-5);
 }
 
@@ -418,4 +423,29 @@ TEST(joined_lights_combine_their_peak_positions_too)
     CHECK(!c.stages.empty());
     if (c.stages.empty()) return;
     CHECK_EQ((int)c.stages[0].members.size(), 1);   // not the joined pair
+}
+
+// ---- Preview compositing matches the built comp ----------------------
+
+// A light near the end of its fade must look as faint in the preview as
+// it does in AE: opacity scales the comp's value directly (working
+// space None), with no display boost that would hold it visibly lit and
+// then pop it off.
+TEST(preview_fades_a_light_exactly_like_the_comp)
+{
+    LayerInfo L;
+    L.thumb_w = 1; L.thumb_h = 1;
+    L.thumb_peak = 1.f;
+    L.thumb_rgba = { 255, 255, 255, 255 };          // EXR value 1.0
+    std::vector<uint8_t> out;
+
+    CHECK(LightenComposite({ { &L, 0.03f, 1.f } }, 1, 1, out));
+    CHECK_EQ((int)out[0], 8);                       // 3% of white
+    CHECK(LightenComposite({ { &L, 1.f, 1.f } }, 1, 1, out));
+    CHECK_EQ((int)out[0], 255);
+
+    // Exposure gamma bends the pixel: 0.5^(1/0.5) = 0.25.
+    L.thumb_rgba = { 180, 180, 180, 255 };          // (180/255)^2 ~ 0.498
+    CHECK(LightenComposite({ { &L, 1.f, 0.5f } }, 1, 1, out));
+    CHECK((int)out[0] >= 62 && (int)out[0] <= 65);
 }

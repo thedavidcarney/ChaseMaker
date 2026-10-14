@@ -2362,6 +2362,26 @@ inline bool IntSlider(const char* label, int& value,
 // ===== Chase tab + wizard =============================================
 
 
+// The hit curve picker: Noah's four Light Hit presets and nothing
+// else. The curve is never edited by hand — a duration lowered under
+// the preset's attack left no fall and the light snapped off. Timing
+// is WHEN lights fire (step / clip / cycles), not this.
+bool HitPresetCombo(const char* label, ChaseTiming& t)
+{
+    int hit = NearestHitPreset(t);
+    const char* names[kHitPresetCount];
+    for (int i = 0; i < kHitPresetCount; ++i) names[i] = kHitPresets[i].name;
+    ImGui::TextUnformatted(label);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(110.f);
+    ImGui::PushID(label);
+    const bool changed = ImGui::Combo("##hitpreset", &hit, names,
+                                      kHitPresetCount);
+    ImGui::PopID();
+    if (changed) ApplyHitPreset(t, hit);
+    return changed;
+}
+
 void DrawWizardForChaseTab(PanelState* state, FrameSnapshot& snap, int chase_index)
 {
     if (chase_index < 0 || chase_index >= (int)snap.chases.size()) return;
@@ -2446,7 +2466,11 @@ void DrawWizardForChaseTab(PanelState* state, FrameSnapshot& snap, int chase_ind
     ImGui::EndChild();
 
     ImGui::SetNextItemWidth(220.f);
-    FrameSlider("Hit duration", state->wizard_hit_duration, 1, 600, 30);
+    {
+        ChaseTiming wt;
+        wt.duration = state->wizard_hit_duration;
+        if (HitPresetCombo("Hit", wt)) state->wizard_hit_duration = wt.duration;
+    }
     ImGui::SetNextItemWidth(220.f);
     FrameSlider("Step duration", state->wizard_step_duration, 1, 120, 4);
 
@@ -2485,9 +2509,14 @@ void DrawWizardForChaseTab(PanelState* state, FrameSnapshot& snap, int chase_ind
             real.tag_filter = state->wizard_tag_filter;
             ApplyTemplateToChase(real, state->wizard_template_index);
             real.timing = state->default_timing;
-            real.timing.duration = state->wizard_hit_duration;
+            {
+                ChaseTiming wt;
+                wt.duration = state->wizard_hit_duration;
+                ApplyHitPreset(real.timing, NearestHitPreset(wt));
+            }
             real.timing.step_duration = state->wizard_step_duration;
-            state->default_timing.duration = state->wizard_hit_duration;
+            ApplyHitPreset(state->default_timing,
+                           NearestHitPreset(real.timing));
             state->default_timing.step_duration = state->wizard_step_duration;
 
             RegenerateChaseStages(real, *state, real.desired_stage_count);
@@ -2641,10 +2670,7 @@ void DrawChaseEditor(PanelState* state, FrameSnapshot& snap, int chase_index,
     bool t_changed = false;
     const float slider_w = 150.f;
     ImGui::SetNextItemWidth(slider_w);
-    if (FrameSlider("Hit Duration", t.duration, 1, 600, 30)) t_changed = true;
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(slider_w);
-    if (FrameSlider("Hit Attack", t.attack, 0, static_cast<int>(t.duration), 5)) t_changed = true;
+    if (HitPresetCombo("Hit", t)) t_changed = true;
     ImGui::SameLine();
     ImGui::SetNextItemWidth(slider_w);
     if (FrameSlider("Hit Hold", t.hold, 0, 600, 0)) t_changed = true;
@@ -2698,16 +2724,14 @@ void DrawChaseEditor(PanelState* state, FrameSnapshot& snap, int chase_index,
         }
         cs.loop_offset = loop_off;
         // Step is auto (period/stages = loop/(stages*cycles)).
-        // Stages fire at integer multiples of step; if user picks
-        // Duration <= step, hits have no tail. If > step, hits
-        // overlap. The trailing tip nudges them toward no-tail.
+        // Stages fire at integer multiples of step. A hit longer than
+        // the step overlaps the next one; each still plays whole.
         ImGui::TextDisabled(
             "Seamless loop: %d-frame source \xC3\x97%d = %d f \xC2\xB7 "
             "%d cycle(s) \xC2\xB7 %zu stages \xC2\xB7 auto step %.2f f "
-            "(set Duration \xE2\x89\xA4 %.2f for no tail) "
             "\xC2\xB7 offset %d f",
             per_src, loop_mult, lf, loop_cyc, n,
-            derived_step, derived_step, loop_off);
+            derived_step, loop_off);
     } else {
         if (FrameSlider("Step", t.step_duration, 1, 120, 4)) t_changed = true;
     }
@@ -3393,10 +3417,7 @@ void DrawScatterEditor(PanelState* state, FrameSnapshot& snap,
     bool t_changed = false;
     const float sw = 150.f;
     ImGui::SetNextItemWidth(sw);
-    if (FrameSlider("Hit Duration", t.duration, 1, 600, 30)) t_changed = true;
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(sw);
-    if (FrameSlider("Hit Attack", t.attack, 0, static_cast<int>(t.duration), 5)) t_changed = true;
+    if (HitPresetCombo("Hit", t)) t_changed = true;
     ImGui::SameLine();
     ImGui::SetNextItemWidth(sw);
     if (FrameSlider("Hit Hold", t.hold, 0, 600, 0)) t_changed = true;

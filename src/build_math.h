@@ -56,9 +56,73 @@ inline TimeRatio RatioFromFps(double fps)
     return TimeRatio{ static_cast<long>(fps + 0.5), 1 };
 }
 
-// The wrapped hit envelope: rise over `attack`, hold at the peak for
-// `hold`, fall for the rest of `duration`, zero outside. `t` and
-// `phase` are frames; the shape repeats every `period` frames.
+// The ease on a hit's PEAK keyframe, as Noah's Light Hit presets set
+// it: speed 0, influence 0..1 into (in) and out of (out) the peak. The
+// start and end keys are linear. Zero influence = a plain linear key.
+struct HitEase {
+    double in_inf  = 0.0;
+    double out_inf = 0.0;
+};
+
+namespace detail {
+
+// One AE temporal-bezier segment from (x0,0|1) to (x3,1|0): solve the
+// cubic's x for `x`, return its y. Control points are given directly.
+inline double BezierY(double x, double x0, double y0, double x1, double y1,
+                      double x2, double y2, double x3, double y3)
+{
+    double lo = 0.0, hi = 1.0, s = 0.5;
+    for (int i = 0; i < 40; ++i) {            // x(s) is monotone here
+        s = 0.5 * (lo + hi);
+        const double u = 1.0 - s;
+        const double xs = u*u*u*x0 + 3*u*u*s*x1 + 3*u*s*s*x2 + s*s*s*x3;
+        if (xs < x) lo = s; else hi = s;
+    }
+    const double u = 1.0 - s;
+    return u*u*u*y0 + 3*u*u*s*y1 + 3*u*s*s*y2 + s*s*s*y3;
+}
+
+} // namespace detail
+
+// One hit, 0..1, at `local` frames after it fires: rise over `attack`,
+// hold at the peak for `hold`, fall over `duration - attack`, zero
+// outside. With an ease, the peak is approached and left at speed 0 —
+// the curve AE plays for the preset's keys. The linear side's handle
+// is modelled a third of the way along the chord — an assumption about
+// AE's mixed linear/bezier segment, NOT yet checked against AE's own
+// valueAtTime. The comp is exact regardless (AE draws it from the
+// baked keys); only the panel preview leans on this.
+inline double HitValue(double local, double attack, double duration,
+                       double hold, HitEase ease = {})
+{
+    const double held  = (hold > 0.0) ? hold : 0.0;
+    const double total = duration + held;
+    if (total <= 0.0 || local < 0.0 || local >= total) return 0.0;
+
+    double att = attack;
+    if (att < 0.001)            att = 0.001;
+    if (att > duration - 0.001) att = duration - 0.001;
+    if (att < 0.001)            att = 0.001;
+    const double fall = (duration - att > 0.001) ? duration - att : 0.001;
+
+    if (local < att) {                                       // rising
+        if (ease.in_inf <= 0.0) return local / att;
+        return detail::BezierY(local, 0.0, 0.0, att / 3.0, 1.0 / 3.0,
+                               att * (1.0 - ease.in_inf), 1.0, att, 1.0);
+    }
+    if (local < att + held) return 1.0;                      // holding
+    const double f0 = att + held;                            // falling
+    if (ease.out_inf <= 0.0) return (total - local) / fall;
+    return detail::BezierY(local, f0, 1.0, f0 + fall * ease.out_inf, 1.0,
+                           f0 + fall * 2.0 / 3.0, 1.0 / 3.0, total, 0.0);
+}
+
+// A light firing every `period` frames from `phase`: each firing plays
+// the WHOLE hit, and where a firing starts before the previous one has
+// finished the two overlap — the brighter wins, exactly as stacked
+// copies of the preset combine under Lighten. Nothing is ever cut
+// short. (This used to wrap a single hit on the period, which threw
+// away the end of any hit longer than the gap: the light snapped off.)
 //
 // Seamlessness comes from this periodicity alone — frame period-1 and
 // frame 0 are ordinary neighbours in continuous time. Do NOT "help" by
@@ -68,27 +132,21 @@ inline TimeRatio RatioFromFps(double fps)
 // `period` must be the SAME fractional value the caller uses elsewhere
 // (loop_frames / cycles, not an integer division of it).
 inline double WrappedEnvelope(double phase, double t, double period,
-                              double attack, double duration, double hold)
+                              double attack, double duration, double hold,
+                              HitEase ease = {})
 {
     if (period <= 0.0) return 0.0;
-    const double held  = (hold > 0.0) ? hold : 0.0;
-    const double total = duration + held;
+    const double total = duration + ((hold > 0.0) ? hold : 0.0);
     if (total <= 0.0) return 0.0;
 
     double local = std::fmod(t - phase, period);
     if (local < 0.0) local += period;
-    if (local >= total) return 0.0;
-
-    double att = attack;
-    if (att < 0.001)              att = 0.001;
-    if (att > duration - 0.001)   att = duration - 0.001;
-    if (att < 0.001)              att = 0.001;
-
-    if (local < att)         return local / att;          // rising
-    if (local < att + held)  return 1.0;                  // holding
-    double fall_len = duration - att;
-    if (fall_len < 0.001) fall_len = 0.001;
-    return (total - local) / fall_len;                    // falling
+    double best = 0.0;
+    for (; local < total; local += period) {     // this firing + earlier ones
+        const double v = HitValue(local, attack, duration, hold, ease);
+        if (v > best) best = v;
+    }
+    return best;
 }
 
 } // namespace build_math

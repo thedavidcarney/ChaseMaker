@@ -113,8 +113,9 @@ TEST(session_round_trips_chase_authoring)
     CHECK_EQ(g.loop_multiple, 2);
     CHECK_EQ(g.loop_cycles, 4);
     CHECK_EQ(g.loop_offset, 7);
-    CHECK_NEAR(g.timing.duration, 22.0, 1e-3);
-    CHECK_NEAR(g.timing.attack, 3.0, 1e-3);
+    // 22 f / attack 3 isn't a preset: it loads as the nearest, Hit 15.
+    CHECK_NEAR(g.timing.duration, 15.0, 1e-3);
+    CHECK_NEAR(g.timing.attack, 4.0, 1e-3);
     CHECK_NEAR(g.timing.hold, 5.0, 1e-3);
     CHECK_NEAR(g.timing.step_duration, 9.0, 1e-3);
     CHECK_NEAR(g.timing.opacity_floor, 12.0, 1e-3);

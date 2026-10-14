@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include "build_math.h"
+
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -54,16 +56,22 @@ inline constexpr float kDefaultChunkStepFrames = 10.f;
 // Opacity 0 -> 100 -> 0; they differ in length AND shape — the short
 // ones punch and decay, the long ones rise and fall evenly. A fresh
 // ChaseTiming already IS Hit 30.
+//
+// The peak key is eased (speed 0) on both properties; start and end
+// keys are linear. Influences read straight from the .ffx ldat blocks
+// (2026-10-14) — gamma's is the same in all four, opacity's is not.
 struct HitPreset {
     const char* name;
     float       duration;      // frames
     float       attack;        // frames to the peak
+    float       op_in_inf,  op_out_inf;   // opacity peak-key influence
+    float       gm_in_inf,  gm_out_inf;   // gamma peak-key influence
 };
 inline const HitPreset kHitPresets[] = {
-    { "Hit 15", 15.f,  4.f },
-    { "Hit 30", 30.f,  5.f },
-    { "Hit 60", 60.f, 30.f },
-    { "Hit 90", 90.f, 45.f },
+    { "Hit 15", 15.f,  4.f, 0.6533f, 0.5996f, 0.5946f, 0.5913f },
+    { "Hit 30", 30.f,  5.f, 0.6533f, 0.5996f, 0.5946f, 0.5913f },
+    { "Hit 60", 60.f, 30.f, 0.4331f, 0.4089f, 0.5946f, 0.5913f },
+    { "Hit 90", 90.f, 45.f, 0.4331f, 0.4089f, 0.5946f, 0.5913f },
 };
 inline constexpr int kHitPresetCount = 4;
 inline constexpr int kDefaultHitPreset = 1;      // Hit 30
@@ -74,6 +82,11 @@ void ApplyHitPreset(ChaseTiming& t, int index);
 
 // Which preset a timing is closest to, for showing the current choice.
 int NearestHitPreset(const ChaseTiming& t);
+
+// The peak-key ease the builder bakes, and the preview draws, for a
+// timing: its nearest preset's. Opacity and gamma differ slightly.
+build_math::HitEase OpacityEase(const ChaseTiming& t);
+build_math::HitEase GammaEase(const ChaseTiming& t);
 
 // ===== Templates ======================================================
 
@@ -347,13 +360,25 @@ float ChaseTotalFrames(const Chase& chase, const PanelState& state,
 
 // One weighted layer going into a composite. `k` is the envelope
 // multiplier (opacity * gamma_at_t), applied linearly.
-struct CompositeContribution { const LayerInfo* L; float k; };
+// One lit light at one moment, as the AE build sets it: layer opacity
+// (0..1) and Exposure's Gamma Correction.
+struct CompositeContribution { const LayerInfo* L; float opacity; float gamma; };
 
-// Lighten-composite weighted contributions, matching the AE build
-// (black solid + Lighten — per-channel max, NOT additive).
+// Composite contributions exactly as the built comp does, so the
+// preview matches it 1:1: each light's pixels through Exposure's gamma
+// (pixel^(1/gamma)), Lighten over the layers below at the layer's
+// opacity, over the black solid, shown clipped at white the way the
+// 32-bit comp viewer shows it (project working space None). Order is
+// bottom layer first — the build's stacking order.
 bool LightenComposite(const std::vector<CompositeContribution>& contribs,
-                      int out_w, int out_h, float shared_peak,
+                      int out_w, int out_h,
                       std::vector<uint8_t>& out_rgba);
+
+// Opacity (0..1) and gamma of stage `si` at `playhead`, each on its own
+// eased curve — exactly what the builder keys. False when the light is
+// off (no contribution).
+bool ChaseStageLookAt(const Chase& chase, size_t si, float playhead,
+                      int loop_frames, float& opacity, float& gamma);
 
 bool BuildChaseComposite(const Chase& chase, const PanelState& state,
                          float playhead,
