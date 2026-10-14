@@ -7,7 +7,7 @@ light-pass workflow; its render-side companion is
 
 > ## ⚠️ 1.0 release candidate — gather team feedback before production
 >
-> **v0.9.0 is the 1.0 release candidate, aimed at AE 2026.** The full
+> **v0.9.1 is the 1.0 release candidate, aimed at AE 2026.** The full
 > pipeline (scan → organize → sequence → build comps in AE) works on
 > Windows x64 and macOS arm64, but it wants broad real-show testing
 > before it's called v1. Use it on real work and send feedback.
@@ -30,11 +30,16 @@ A dockable panel inside After Effects (**Window → Chase Maker**) that:
   scatter) or by hand, with a live in-panel preview.
 - Builds the chase directly into the AE project: one render-time
   layer per light with the **EXRDemux** effect applied and the
-  layer-name hash set, opacity + Exposure-gamma envelopes keyframed,
-  on a Lighten stack over a black solid.
+  layer-name hash set, and each firing keyed with the full Light Hit
+  preset curve (Hit 15 / 30 / 60 / 90: opacity + Exposure gamma, eased
+  peak) on a Lighten stack over a black solid. The curve is never
+  reshaped — timing only moves when lights fire, and a light that
+  fires again before its last hit ends overlaps it instead of cutting
+  it off.
 - For animated sequence sources, builds a **seamless loop** the exact
-  length of the source — footage time-locked, the chase expressed as
-  a wrapped envelope so it loops cleanly with the scene animation.
+  length of the source — footage time-locked, with each light's
+  firings baked across the loop point so it loops cleanly with the
+  scene animation.
 
 The render side (name-based, re-render-stable per-layer EXR selection)
 is handled by EXRDemux, maintained separately. **EXRDemux must be
@@ -48,7 +53,7 @@ elsewhere. Chase Maker only builds the chase structure.
 
 ## Things I didn't test very much
 
-- AE versions other than 2025 and 2026. v0.9.0 builds and installs
+- AE versions other than 2025 and 2026. v0.9.1 builds and installs
   on Win x64 + macOS arm64 for AE 2025 and 2026; AE 2025 has the most
   mileage, broad AE 2026 real-comp testing is exactly what this RC is
   for.
