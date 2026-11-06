@@ -44,10 +44,11 @@ std::string EnvironmentHint(const std::string& display);
 // Everything else falls through to StartScan (the EXR/sequence path).
 // This is the ONE chokepoint for drag-in, the file picker, and session
 // restore so extension routing lives in a single place. `append`,
-// `source_id`, and `frame_index` carry the same meaning as StartScan.
+// `source_id`, `frame_index` and `animation_hint` carry the same
+// meaning as StartScan.
 void AddSourcePath(const std::string& path, PanelState* state,
                    bool append = true, uint32_t source_id = 0,
-                   int frame_index = 0);
+                   int frame_index = -1, int animation_hint = -1);
 
 // Compute centroid metrics + thumbnail from ONE already-decoded frame
 // (linear R/G/B planes, w*h floats each) and write them into `out`
@@ -81,12 +82,19 @@ void AnalyzeFramePixels(const std::vector<float>& r,
 // `path` may be a concrete .exr, a directory of frames, or a
 // sequence-token path (e.g. name_[0001-0060].exr / name_####.exr /
 // name_%04d.exr). It is resolved to a single frame to scan;
-// `frame_index` (0-based, clamped) selects which frame. The scanner
-// only needs one representative frame — light positions don't move
-// across the chase, the chase is the animation layered on top.
+// `frame_index` (0-based, clamped) selects which frame; the default -1
+// scans the picked file itself (frame 0 for a folder / token). The
+// sequence is only the unbroken run of frame numbers around it, so
+// versioned siblings (name_v1 0001 / name_v3 0001) never join it. The
+// scanner only needs one representative frame — light positions don't
+// move across the chase, the chase is the animation layered on top.
+//
+// `animation_hint`: -1 = decide from the input (animation only for a
+// folder / token), 0 = still, 1 = sequence. Set when the source comes
+// from an AE project item, so AE's own import decides.
 void StartScan(const std::string& path, PanelState* state,
                bool append = true, uint32_t source_id = 0,
-               int frame_index = 0);
+               int frame_index = -1, int animation_hint = -1);
 
 // Force-include a layer that the auto-skip heuristic dropped (e.g.
 // a light named "Crypto_Bounce" that got false-matched as a

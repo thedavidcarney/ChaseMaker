@@ -321,6 +321,7 @@ if(CHASEMAKER_BUILD_TESTS)
         tests/test_sort_sources.cpp
         tests/test_metrics.cpp
         tests/test_exr_decode.cpp
+        tests/test_sequence_resolve.cpp
         tests/test_session.cpp
         tests/test_skiplist.cpp
         tests/test_undo.cpp

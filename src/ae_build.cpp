@@ -176,14 +176,19 @@ std::string NormPath(const std::string& s)
 }
 
 // Find a footage item already in the project whose source path
-// matches `path` OR `alt_path` (the latter lets us reuse a sequence
-// the user imported themselves — AE reports its path as frame 0,
-// which is our scan_path). Returns nullptr in *out_item if not found.
+// matches `path` OR `alt_path` AND whose file count is `want_files`
+// (1 = a still or movie, N = an N-frame image sequence; AE reports a
+// sequence's path as its first frame). The count check matters: an
+// artist's still import of Seq_0002.exr must not be reused for an
+// animation source, or the built comps play one frame for the whole
+// loop. `want_files` < 0 accepts any count. Returns nullptr in
+// *out_item if not found.
 A_Err FindFootageByPath(AEGP_SuiteHandler& sp,
                         AEGP_ProjectH proj,
                         AEGP_PluginID plugin_id,
                         const std::string& path,
                         const std::string& alt_path,
+                        A_long want_files,
                         AEGP_ItemH* out_item)
 {
     *out_item = nullptr;
@@ -203,7 +208,11 @@ A_Err FindFootageByPath(AEGP_SuiteHandler& sp,
                         fh, 0, AEGP_FOOTAGE_MAIN_FILE_INDEX, &hpath))
                 {
                     std::string p = NormPath(MemHandleToString(sp, hpath));
-                    if (p == want || (!want2.empty() && p == want2)) {
+                    A_long files = 0, per_frame = 0;
+                    sp.FootageSuite5()->AEGP_GetFootageNumFiles(
+                        fh, &files, &per_frame);
+                    if ((p == want || (!want2.empty() && p == want2)) &&
+                        (want_files < 0 || files == want_files)) {
                         *out_item = it;
                         return A_Err_NONE;
                     }
@@ -217,34 +226,87 @@ A_Err FindFootageByPath(AEGP_SuiteHandler& sp,
     return A_Err_NONE;
 }
 
+// The frame number in a frame file's name: its LAST digit run, the
+// same split the scanner's sequence resolver uses. -1 if none.
+long long FrameNumberOf(const std::string& file)
+{
+    const std::string norm = NormPath(file);
+    const size_t slash = norm.find_last_of('/');
+    const std::string fn =
+        slash == std::string::npos ? norm : norm.substr(slash + 1);
+    size_t end = fn.size();
+    while (end > 0 && !std::isdigit(static_cast<unsigned char>(fn[end - 1]))) --end;
+    size_t beg = end;
+    while (beg > 0 && std::isdigit(static_cast<unsigned char>(fn[beg - 1]))) --beg;
+    if (beg == end) return -1;
+    try { return std::stoll(fn.substr(beg, end - beg)); } catch (...) { return -1; }
+}
+
+// `file` with its frame number (that same last digit run) replaced by
+// `number`, keeping the zero padding: (".../Seq_0002.exr", 1) ->
+// ".../Seq_0001.exr".
+std::string FrameFileAt(const std::string& file, long long number)
+{
+    const size_t slash = file.find_last_of("/\\");
+    const size_t fn0 = slash == std::string::npos ? 0 : slash + 1;
+    size_t end = file.size();
+    while (end > fn0 && !std::isdigit(static_cast<unsigned char>(file[end - 1]))) --end;
+    size_t beg = end;
+    while (beg > fn0 && std::isdigit(static_cast<unsigned char>(file[beg - 1]))) --beg;
+    if (beg == end) return file;
+    std::string digits = std::to_string(number);
+    if (digits.size() < end - beg) digits.insert(0, end - beg - digits.size(), '0');
+    return file.substr(0, beg) + digits + file.substr(end);
+}
+
 // Find or import the source EXR. The newly-imported item lands in
-// the chasemaker_folder so users can find it.
+// the chasemaker_folder so users can find it. `seq_frames` > 1 imports
+// an animation source as an image sequence; `scan_frame` is the
+// scanned frame's 0-based position in it.
 A_Err EnsureFootage(AEGP_SuiteHandler& sp,
                     AEGP_ProjectH proj,
                     AEGP_PluginID plugin_id,
                     const std::string& path,
                     const std::string& scan_path,
-                    bool as_sequence,
+                    int seq_frames,
+                    int scan_frame,
                     AEGP_ItemH chasemaker_folder,
                     AEGP_ItemH* out_footage)
 {
-    A_Err err = FindFootageByPath(sp, proj, plugin_id, path,
-                                  scan_path, out_footage);
+    const bool as_sequence = seq_frames > 1;
+    // A sequence item is found by its FIRST frame, which is not the
+    // scanned one when the artist picked Seq_0002.
+    const long long n = as_sequence ? FrameNumberOf(scan_path) : -1;
+    const std::string seq_first =
+        n >= 0 ? FrameFileAt(scan_path, n - scan_frame) : std::string();
+    A_Err err = as_sequence
+        ? FindFootageByPath(sp, proj, plugin_id, seq_first, std::string(),
+                            seq_frames, out_footage)
+        : FindFootageByPath(sp, proj, plugin_id, path, scan_path,
+                            1, out_footage);
     if (err) return err;
     if (*out_footage) return A_Err_NONE;
-    // Not found — import. For an animation source import the whole
-    // image sequence (a concrete frame path + all_in_folder) so the
-    // built comp animates; otherwise import the path as-is (still).
+    // Not found — import. For an animation source import the image
+    // sequence (a concrete frame path + all_in_folder) so the built comp
+    // animates; otherwise import the path as-is (still).
     AEGP_FootageH footH = nullptr;
     const std::string import_path =
         (as_sequence && !scan_path.empty()) ? scan_path : path;
     std::vector<A_UTF16Char> u16 = ToUtf16(import_path);
     AEGP_FileSequenceImportOptions seq{};
     if (as_sequence) {
-        seq.all_in_folderB     = TRUE;
-        seq.force_alphabeticalB = TRUE;
-        seq.start_frameL       = AEGP_ANY_FRAME;
-        seq.end_frameL         = AEGP_ANY_FRAME;
+        // Exactly the frame run the scanner resolved. Forced
+        // alphabetical order swept EVERY .exr in the folder in (other
+        // versions, stray stills); numbered order + an explicit range
+        // keeps the footage the same length as frame_count.
+        seq.all_in_folderB      = TRUE;
+        seq.force_alphabeticalB = FALSE;
+        seq.start_frameL        = AEGP_ANY_FRAME;
+        seq.end_frameL          = AEGP_ANY_FRAME;
+        if (n >= 0 && n - scan_frame >= 0) {
+            seq.start_frameL = static_cast<A_long>(n - scan_frame);
+            seq.end_frameL   = static_cast<A_long>(n - scan_frame + seq_frames - 1);
+        }
     }
     err = sp.FootageSuite5()->AEGP_NewFootage(
         plugin_id, u16.data(),
@@ -1178,6 +1240,7 @@ BuildResult DoBuild(PanelState* state, int chase_index, bool build_all)
     // sequence) — that's what needs all_in_folder import. A movie or a
     // single still is NOT a sequence even though it may be loop-mode.
     bool active_is_seq = false;
+    int  active_frames = 1, active_scan_frame = 0;
     {
         std::lock_guard<std::mutex> lk(state->mu);
         const Source* src = ActiveSource(*state);
@@ -1189,6 +1252,8 @@ BuildResult DoBuild(PanelState* state, int chase_index, bool build_all)
         src_scan_path = src->scan_path;
         active_is_seq =
             (src->animation && src->frame_count > 1 && !src->is_movie);
+        active_frames     = active_is_seq ? src->frame_count : 1;
+        active_scan_frame = src->scan_frame;
         ctx.src_w = src->image_width;
         ctx.src_h = src->image_height;
         // Loop-mode is a SESSION property: if ANY loaded source is an
@@ -1252,7 +1317,7 @@ BuildResult DoBuild(PanelState* state, int chase_index, bool build_all)
     // all_in_folder import; a movie or single still imports as one file
     // even though the session is loop-mode.
     if (EnsureFootage(sp, ctx.proj, ctx.plugin_id, src_path,
-                      src_scan_path, active_is_seq,
+                      src_scan_path, active_frames, active_scan_frame,
                       ctx.chasemaker_folder, &ctx.exr_footage) ||
         !ctx.exr_footage)
     {
@@ -1268,7 +1333,8 @@ BuildResult DoBuild(PanelState* state, int chase_index, bool build_all)
     // under lock, then ensure-or-find each. Failure on a non-active
     // source is not fatal — its lights just won't be placed.
     struct SrcSnap {
-        uint32_t id; std::string path; std::string scan; bool anim;
+        uint32_t id; std::string path; std::string scan;
+        int frames; int scan_frame;
     };
     std::vector<SrcSnap> srcs;
     uint32_t active_sid = 0;
@@ -1280,9 +1346,9 @@ BuildResult DoBuild(PanelState* state, int chase_index, bool build_all)
             // exclude them from the sequence-import flag even though
             // they're loop-mode. Also record movie ids so the demux
             // step is skipped for their layers.
+            const bool seq = s.animation && s.frame_count > 1 && !s.is_movie;
             srcs.push_back({ s.source_id, s.path, s.scan_path,
-                              s.animation && s.frame_count > 1 &&
-                              !s.is_movie });
+                              seq ? s.frame_count : 1, s.scan_frame });
             if (s.is_movie) ctx.movie_source_ids.insert(s.source_id);
         }
         if (const Source* a = ActiveSource(*state)) active_sid = a->source_id;
@@ -1292,7 +1358,8 @@ BuildResult DoBuild(PanelState* state, int chase_index, bool build_all)
         if (s.id == active_sid) continue;   // already imported above
         AEGP_ItemH foot = nullptr;
         if (!EnsureFootage(sp, ctx.proj, ctx.plugin_id, s.path,
-                           s.scan, s.anim, ctx.chasemaker_folder, &foot)
+                           s.scan, s.frames, s.scan_frame,
+                           ctx.chasemaker_folder, &foot)
             && foot)
         {
             ctx.footages[s.id] = foot;
@@ -1470,7 +1537,8 @@ void AnalyzeOneMovie(AEGP_SuiteHandler& sp, AEGP_ProjectH proj,
     // un-conformed length while the build used the conformed footage.
     AEGP_ItemH item = nullptr;
     bool imported_temp = false;
-    FindFootageByPath(sp, proj, plugin_id, path, path, &item);
+    FindFootageByPath(sp, proj, plugin_id, path, path,
+                      /*want_files=*/-1, &item);
     if (!item) {
         AEGP_FootageH footH = nullptr;
         std::vector<A_UTF16Char> u16 = ToUtf16(path);
@@ -1813,6 +1881,28 @@ bool ProjectHasSession(PanelState* state)
     return text.compare(0, std::strlen(kSessionHeader), kSessionHeader) == 0;
 }
 
+namespace {
+
+// Nothing in the project but its root folder — a fresh File > New Project.
+bool ProjectIsEmpty(PanelState* state)
+{
+    AEGP_SuiteHandler sp(reinterpret_cast<SPBasicSuite*>(state->pica_basicP));
+    AEGP_ProjectH proj = nullptr;
+    if (sp.ProjSuite6()->AEGP_GetProjectByIndex(0, &proj) || !proj) return false;
+    AEGP_ItemH root = nullptr, it = nullptr;
+    sp.ProjSuite6()->AEGP_GetProjectRootFolder(proj, &root);
+    sp.ItemSuite9()->AEGP_GetFirstProjItem(proj, &it);
+    while (it) {
+        if (it != root) return false;
+        AEGP_ItemH next = nullptr;
+        sp.ItemSuite9()->AEGP_GetNextProjItem(proj, it, &next);
+        it = next;
+    }
+    return true;
+}
+
+} // namespace
+
 bool LoadSessionFromProject(PanelState* state, std::string* out_error)
 {
     if (out_error) out_error->clear();
@@ -1857,10 +1947,14 @@ void MaintainProjectSession(PanelState* state)
 
     // ---- Did AE switch projects? ------------------------------------
     // If so the session follows: that is the whole point of storing it
-    // in the .aep. A project with no stored session leaves the current
-    // one alone rather than wiping it — the artist may be about to
-    // build this rig into that project, and auto-save will put it
-    // there.
+    // in the .aep. A project with no stored session gets a blank one —
+    // David, 2026-11-06: carrying the last project's session over (and
+    // auto-saving it into the new .aep) read as stale cache. To reuse a
+    // rig in another project, save a .chasemaker.json and load it there.
+    //
+    // One exception: edits not yet written when the name changes. That
+    // is a Save As of the same project (the folder only lands on the
+    // next debounced write), so keep them and let the write below run.
     std::string project;
     {
         std::lock_guard<std::mutex> lk(state->mu);
@@ -1869,15 +1963,24 @@ void MaintainProjectSession(PanelState* state)
     if (project.empty()) return;
 
     bool switched = false;
+    bool was_stored = false;
     {
         std::lock_guard<std::mutex> lk(state->mu);
         if (state->project_session_key != project) {
             state->project_session_key = project;
             switched = true;
         }
+        was_stored = state->project_session_stored;
     }
+    // Same name, but the folder we stored is gone and the project is
+    // empty: File > New Project from one unsaved "Untitled Project" to
+    // another. (Not just "folder gone" — an AE Ctrl+Z of our first
+    // write removes the folder too, and must not wipe the session.)
+    const bool has_session = ProjectHasSession(state);
+    if (!switched && was_stored && !has_session && ProjectIsEmpty(state))
+        switched = true;
     if (switched) {
-        if (ProjectHasSession(state)) {
+        if (has_session) {
             std::string err;
             const bool ok = LoadSessionFromProject(state, &err);
             std::lock_guard<std::mutex> lk(state->mu);
@@ -1887,10 +1990,24 @@ void MaintainProjectSession(PanelState* state)
                 state->session_dirty_ticks = 0;
                 // Whatever we just read IS what the project holds.
                 state->project_store_hash = 0;
+                state->project_session_stored = true;
             } else {
                 state->project_store_status = err;
             }
             return;   // never load and save on the same tick
+        }
+        {
+            std::lock_guard<std::mutex> lk(state->mu);
+            state->project_session_stored = false;
+        }
+        if (!state->session_dirty.load()) {
+            session_io::NewSession(state);
+            state->session_dirty = false;
+            std::lock_guard<std::mutex> lk(state->mu);
+            state->session_dirty_ticks = 0;
+            state->project_store_hash = 0;
+            state->project_store_status.clear();
+            return;
         }
         std::lock_guard<std::mutex> lk(state->mu);
         state->project_store_status.clear();
@@ -1938,6 +2055,7 @@ void MaintainProjectSession(PanelState* state)
     state->session_dirty = false;
     if (ok) {
         state->project_store_hash = h;
+        state->project_session_stored = true;
         state->project_store_status = "Stored in " + project;
     } else {
         // Leave the hash alone so the next tick tries again, and say
@@ -2052,8 +2170,14 @@ void AddActiveProjectItem(PanelState* state)
     // Route by extension exactly like a drop: single-light formats
     // (movie/still) take the AE-render analysis path — which re-finds
     // THIS item and reads its STILL/sequence flags + interpretation;
-    // .exr goes to the multilayer OpenEXR scanner.
-    exr_scan::AddSourcePath(path, state, /*append=*/true, /*source_id=*/0);
+    // .exr goes to the multilayer OpenEXR scanner. How the artist
+    // imported it (still vs image sequence) decides animation, so the
+    // panel and the AE item agree.
+    A_long num_files = 1, files_per_frame = 1;
+    sp.FootageSuite5()->AEGP_GetFootageNumFiles(fh, &num_files, &files_per_frame);
+    exr_scan::AddSourcePath(path, state, /*append=*/true, /*source_id=*/0,
+                            /*frame_index=*/-1,
+                            /*animation_hint=*/num_files > 1 ? 1 : 0);
 }
 
 } // namespace ae_build

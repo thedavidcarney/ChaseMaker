@@ -611,12 +611,23 @@ bool HasExrExt(const fs::path& p)
     return e == ".exr";
 }
 
-// Files in `dir` whose name is exactly prefix + <digits> + suffix.
-// prefix/suffix are matched LITERALLY (pass/sequence names are
-// arbitrary strings — no regex, per project rules). Sorted by the
-// integer value of the digit run so frame 1 is index 0.
+// Files in `dir` whose name is exactly prefix + <digits> + suffix,
+// cut down to ONE unbroken run of frame numbers: the run holding the
+// file named `anchor` (a bare filename), or the first run when
+// `anchor` is empty. prefix/suffix are matched LITERALLY (pass/sequence
+// names are arbitrary strings — no regex, per project rules). Sorted by
+// the integer value of the digit run so the run's first frame is
+// index 0.
+//
+// The run cut is what keeps versions apart: Blender writes
+// `Floor_v3` + frame `0001` as Floor_v30001.exr, so Floor_v10001 /
+// v20001 / v30001 share a prefix and suffix but are not consecutive
+// frames — without it they were read as one sequence and frame 1 (the
+// OLDEST version) got scanned, which looked like a stale cache. A real
+// sequence missing a frame splits here too, same as AE's own gap.
 std::vector<std::string> CollectNumberedSiblings(
-    const fs::path& dir, const std::string& prefix, const std::string& suffix)
+    const fs::path& dir, const std::string& prefix, const std::string& suffix,
+    const std::string& anchor)
 {
     std::vector<std::pair<long long, std::string>> hits;
     std::error_code ec;
@@ -646,8 +657,18 @@ std::vector<std::string> CollectNumberedSiblings(
             return a.second < b.second;
         });
     std::vector<std::string> out;
-    out.reserve(hits.size());
-    for (auto& h : hits) out.push_back(std::move(h.second));
+    for (size_t i = 0; i < hits.size(); ) {
+        size_t j = i + 1;
+        while (j < hits.size() && hits[j].first == hits[j - 1].first + 1) ++j;
+        bool has_anchor = anchor.empty();
+        for (size_t k = i; k < j && !has_anchor; ++k)
+            has_anchor = fs::path(hits[k].second).filename().string() == anchor;
+        if (has_anchor) {
+            for (size_t k = i; k < j; ++k) out.push_back(std::move(hits[k].second));
+            break;
+        }
+        i = j;
+    }
     return out;
 }
 
@@ -678,7 +699,8 @@ bool SplitSeqName(const std::string& fn, std::string& prefix,
 // directory of frames, or a sequence-token path like name_[0001-0060]
 // .exr / name_####.exr / name_%04d.exr) into a single concrete EXR
 // file to actually open. `frame_index` (0-based) picks which frame of
-// the discovered sequence to use; it is clamped into range. Returns
+// the discovered sequence to use; it is clamped into range. Negative =
+// the picked file itself for a concrete-file input, else frame 0. Returns
 // false + a human-readable reason on failure.
 bool ResolveExrFrame(const std::string& input, int frame_index,
                      std::string& out_file, int& out_count,
@@ -712,7 +734,7 @@ bool ResolveExrFrame(const std::string& input, int frame_index,
             std::sort(all.begin(), all.end());
             std::string pfx, sfx;
             if (SplitSeqName(all.front(), pfx, sfx))
-                frames = CollectNumberedSiblings(in, pfx, sfx);
+                frames = CollectNumberedSiblings(in, pfx, sfx, all.front());
             if (frames.empty())
                 frames.push_back((in / all.front()).string());
         }
@@ -725,8 +747,18 @@ bool ResolveExrFrame(const std::string& input, int frame_index,
         if (!SplitSeqName(fn, pfx, sfx)) {
             frames.push_back(in.string());          // standalone, no number
         } else {
-            frames = CollectNumberedSiblings(in.parent_path(), pfx, sfx);
+            frames = CollectNumberedSiblings(in.parent_path(), pfx, sfx, fn);
             if (frames.empty()) frames.push_back(in.string());
+        }
+        // No frame asked for (a fresh pick): scan the picked file
+        // itself, not the first frame of its run.
+        if (frame_index < 0) {
+            for (size_t k = 0; k < frames.size(); ++k) {
+                if (fs::path(frames[k]).filename().string() == fn) {
+                    frame_index = static_cast<int>(k);
+                    break;
+                }
+            }
         }
     } else {
         // Doesn't exist as-is: treat the filename as a sequence token.
@@ -767,7 +799,8 @@ bool ResolveExrFrame(const std::string& input, int frame_index,
                 (fn[after] == 'd' || fn[after] == 'D' || fn[after] == 'i'))
                 ++after;
         }
-        frames = CollectNumberedSiblings(parent, prefix, fn.substr(after));
+        frames = CollectNumberedSiblings(parent, prefix, fn.substr(after),
+                                         std::string());
     }
 
     if (frames.empty()) {
@@ -784,7 +817,8 @@ bool ResolveExrFrame(const std::string& input, int frame_index,
 }
 
 void DoScan(const std::string& input, PanelState* state,
-            bool append, uint32_t fixed_source_id, int frame_index)
+            bool append, uint32_t fixed_source_id, int frame_index,
+            int animation_hint)
 {
     std::string path;
     int frame_count = 1, used_frame = 0;
@@ -1048,7 +1082,11 @@ void DoScan(const std::string& input, PanelState* state,
             // every chase got crammed into a 3-frame loop.
             // frame_count still reports the siblings, so the Sources
             // tab can offer to treat it as an animation after all.
-            src.animation    = asked_for_sequence && (frame_count > 1);
+            // Added from an AE project item: AE's own import (still vs
+            // sequence) decides instead.
+            const bool want_anim = animation_hint >= 0 ? animation_hint != 0
+                                                       : asked_for_sequence;
+            src.animation    = want_anim && (frame_count > 1);
             src.image_width  = img_w;
             src.image_height = img_h;
             src.layers       = std::move(layers);
@@ -1103,7 +1141,8 @@ void DoScan(const std::string& input, PanelState* state,
 } // namespace
 
 void StartScan(const std::string& path, PanelState* state,
-               bool append, uint32_t source_id, int frame_index)
+               bool append, uint32_t source_id, int frame_index,
+               int animation_hint)
 {
     if (!state) return;
     if (state->scanning.exchange(true)) {
@@ -1118,14 +1157,15 @@ void StartScan(const std::string& path, PanelState* state,
         state->last_status = "Opening EXR...";
         state->last_error.clear();
     }
-    std::thread([state, path, append, source_id, frame_index]() {
-        DoScan(path, state, append, source_id, frame_index);
+    std::thread([state, path, append, source_id, frame_index, animation_hint]() {
+        DoScan(path, state, append, source_id, frame_index, animation_hint);
         state->scanning = false;
     }).detach();
 }
 
 void AddSourcePath(const std::string& path, PanelState* state,
-                   bool append, uint32_t source_id, int frame_index)
+                   bool append, uint32_t source_id, int frame_index,
+                   int animation_hint)
 {
     if (!state) return;
 
@@ -1147,7 +1187,7 @@ void AddSourcePath(const std::string& path, PanelState* state,
         ext == ".jpg" || ext == ".jpeg" || ext == ".tga"  ||
         ext == ".dpx" || ext == ".hdr";
     if (!single_light) {
-        StartScan(path, state, append, source_id, frame_index);
+        StartScan(path, state, append, source_id, frame_index, animation_hint);
         return;
     }
 

@@ -622,6 +622,11 @@ struct PanelState {
     // Hash of what was last written, so an unchanged session never
     // rewrites (each write IS an AE undo step).
     uint64_t                      project_store_hash = 0;
+    // The open project holds our session folder (we loaded or wrote it).
+    // Its disappearance from an otherwise EMPTY project is how a File >
+    // New Project between two "Untitled Project"s is told apart, since
+    // the name — `project_session_key` — doesn't change.
+    bool                          project_session_stored = false;
     // Human-readable result of the last store, shown in the toolbar.
     std::string                   project_store_status;
 
