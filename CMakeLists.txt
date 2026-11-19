@@ -258,45 +258,37 @@ if(MSVC)
         $<$<NOT:$<CONFIG:Debug>>:/OPT:ICF>)
 endif()
 
-# ----- Post-build install (dev iteration loop) -----
-# Mirrors EXRDemux's deployed layout: Plug-ins/<PluginName>/<PluginName>.aex
-# Pass an empty string (-DCHASEMAKER_AE_PLUGIN_DIR=) to disable; CI
-# should always disable.
+# ----- Dev deploy (opt-in: `cmake --build --preset <p> --target deploy`) -----
+# Mirrors EXRDemux. Normal builds copy nothing. The deploy target copies
+# the build over the copy the team tool manager (IFTK) installs, so AE
+# only ever sees one ChaseMaker. Don't deploy anywhere else: a second
+# copy makes AE load the panel twice. Windows default is IFTK's shared
+# MediaCore folder (every AE version loads it); on Mac IFTK installs per
+# AE version, so set CHASEMAKER_DEPLOY_DIR to "<AE>/Plug-ins/NoSchmo".
+# Mac: ad-hoc sign the bundle (codesign --force --deep --sign -) first.
 if(WIN32)
-    # EVERY installed AE version gets the fresh build, not just one.
-    # A single hard-coded version left a four-month-old .aex sitting in
-    # AE 2026 while every build went to 2025 — and nothing about the
-    # panel says which build you are looking at except its title stamp.
-    # Only directories that actually exist are wired up, so this list
-    # can name versions this machine doesn't have.
-    set(CHASEMAKER_AE_PLUGIN_DIRS
-        "C:/Program Files/Adobe/Adobe After Effects 2026/Support Files/Plug-ins/ChaseMaker"
-        "C:/Program Files/Adobe/Adobe After Effects 2025/Support Files/Plug-ins/ChaseMaker"
-        CACHE STRING
-        "Semicolon-separated AE plug-ins subdirectories to drop ChaseMaker.aex into after each build.")
-
-    # The documented CI switch stays: -DCHASEMAKER_AE_PLUGIN_DIR= turns
-    # the whole post-build install off.
-    if(DEFINED CHASEMAKER_AE_PLUGIN_DIR AND NOT CHASEMAKER_AE_PLUGIN_DIR)
-        set(CHASEMAKER_AE_PLUGIN_DIRS "")
-    endif()
-
-    foreach(_cm_dir IN LISTS CHASEMAKER_AE_PLUGIN_DIRS)
-        # The Plug-ins parent is what tells us the version is installed;
-        # our own subfolder may not exist yet on a first build.
-        get_filename_component(_cm_parent "${_cm_dir}" DIRECTORY)
-        if(NOT IS_DIRECTORY "${_cm_parent}")
-            message(STATUS "ChaseMaker: skipping ${_cm_dir} (not installed)")
-            continue()
-        endif()
-        add_custom_command(TARGET ChaseMaker POST_BUILD
-            COMMAND "${CMAKE_COMMAND}" -E make_directory "${_cm_dir}"
-            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-                    "$<TARGET_FILE:ChaseMaker>"
-                    "${_cm_dir}/"
-            COMMENT "Installing ChaseMaker.aex to ${_cm_dir}"
+    set(_cm_deploy_default "$ENV{ProgramFiles}/Adobe/Common/Plug-ins/7.0/MediaCore/NoSchmo")
+else()
+    set(_cm_deploy_default "")
+endif()
+set(CHASEMAKER_DEPLOY_DIR "${_cm_deploy_default}" CACHE PATH
+    "Folder the deploy target copies the plugin into (IFTK's install folder)")
+if(CHASEMAKER_DEPLOY_DIR)
+    if(APPLE)
+        add_custom_target(deploy
+            COMMAND rm -rf "${CHASEMAKER_DEPLOY_DIR}/ChaseMaker.plugin"
+            COMMAND ditto "$<TARGET_BUNDLE_DIR:ChaseMaker>" "${CHASEMAKER_DEPLOY_DIR}/ChaseMaker.plugin"
+            DEPENDS ChaseMaker
+            COMMENT "Deploying ChaseMaker.plugin to ${CHASEMAKER_DEPLOY_DIR}"
             VERBATIM)
-    endforeach()
+    else()
+        add_custom_target(deploy
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${CHASEMAKER_DEPLOY_DIR}"
+            COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:ChaseMaker>" "${CHASEMAKER_DEPLOY_DIR}/ChaseMaker.aex"
+            DEPENDS ChaseMaker
+            COMMENT "Deploying ChaseMaker.aex to ${CHASEMAKER_DEPLOY_DIR}"
+            VERBATIM)
+    endif()
 endif()
 
 # ----- Tests -----

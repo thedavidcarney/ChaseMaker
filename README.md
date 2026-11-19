@@ -71,18 +71,15 @@ Feedback or wishlists welcome.
 
 ## Install
 
-Requires **EXRDemux** installed in the same AE
-([github.com/thedavidcarney/EXRDemux](https://github.com/thedavidcarney/EXRDemux)).
+**Install it from IFTK**, the team's tool manager (Full Releases > ChaseMaker). IFTK installs, updates and uninstalls it on Windows and Mac, and clears the Mac quarantine flag itself. Install **EXRDemux** from IFTK too; built comps need it to render ([github.com/thedavidcarney/EXRDemux](https://github.com/thedavidcarney/EXRDemux)).
 
-**Windows:** drop `ChaseMaker.aex` into
-`C:\Program Files\Adobe\Adobe After Effects <version>\Support Files\Plug-ins\ChaseMaker\`
-(e.g. `Adobe After Effects 2026`) and restart AE.
+If you need to install by hand, use the same folders IFTK uses, so IFTK can find and replace the copy later. Don't put it anywhere else: two copies make AE load the panel twice.
 
-**macOS:** drop the `ChaseMaker.plugin` bundle into
-`/Applications/Adobe After Effects <version>/Plug-ins/ChaseMaker/`
-(e.g. `Adobe After Effects 2026`) and restart AE. The bundle is
-ad-hoc signed; if Gatekeeper blocks it, run
-`xattr -dr com.apple.quarantine "/Applications/Adobe After Effects <version>/Plug-ins/ChaseMaker/ChaseMaker.plugin"`.
+**Windows:** `C:\Program Files\Adobe\Common\Plug-ins\7.0\MediaCore\NoSchmo\ChaseMaker.aex`, then restart AE.
+
+**macOS:** `/Applications/Adobe After Effects <version>/Plug-ins/NoSchmo/ChaseMaker.plugin`, then restart AE. The bundle is ad-hoc signed; if Gatekeeper blocks it, run `xattr -dr com.apple.quarantine "/Applications/Adobe After Effects <version>/Plug-ins/NoSchmo/ChaseMaker.plugin"`.
+
+Older instructions put it in `Support Files\Plug-ins\ChaseMaker\` (Windows) or `Plug-ins/ChaseMaker/` (Mac). IFTK will remove those copies once it supports them; until then, don't install from IFTK on a machine that has one.
 
 The panel appears under **Window → Chase Maker** (dockable, or
 float it as a separate editor).
@@ -103,10 +100,17 @@ cmake --preset win-x64-release
 cmake --build --preset win-x64-release
 ```
 
-Drops `ChaseMaker.aex` into `build/win-x64-release/` and, on this dev
-machine, auto-installs it to the AE 2025 Plug-ins folder. Override
-with `-DCHASEMAKER_AE_PLUGIN_DIR=<path>` or disable with
-`-DCHASEMAKER_AE_PLUGIN_DIR=`.
+Drops `ChaseMaker.aex` into `build/win-x64-release/`. Normal builds
+copy nothing. To try a build in AE, run the opt-in deploy target,
+which overwrites the copy IFTK installs (so AE never loads two):
+
+```
+cmake --build --preset win-x64-release --target deploy
+```
+
+The folder is `CHASEMAKER_DEPLOY_DIR` (Windows default: the shared
+MediaCore `NoSchmo` folder; on Mac set it to
+`<AE>/Plug-ins/NoSchmo`). IFTK zips: `python scripts/package_iftk.py <version>`.
 
 ### macOS
 

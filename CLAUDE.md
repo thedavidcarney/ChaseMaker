@@ -195,9 +195,13 @@ cmake --preset mac-arm64-release
 cmake --build --preset mac-arm64-release
 ```
 
-POST_BUILD on Windows auto-installs `ChaseMaker.aex` to
-`C:\Program Files\Adobe\Adobe After Effects 2025\Support Files\Plug-ins\ChaseMaker\`.
-Disable with `-DCHASEMAKER_AE_PLUGIN_DIR=`. **AE has to be closed**
+Normal builds copy nothing. Dev deploy is opt-in, mirroring EXRDemux:
+`cmake --build --preset win-x64-release --target deploy` overwrites
+only IFTK's copy (`CHASEMAKER_DEPLOY_DIR`, Windows default
+`C:\Program Files\Adobe\Common\Plug-ins\7.0\MediaCore\NoSchmo\`; on Mac
+set it to `<AE>/Plug-ins/NoSchmo`). Never deploy into
+`Support Files\Plug-ins\ChaseMaker\`: two copies = AE loads ChaseMaker
+twice. IFTK zips: `scripts/package_iftk.py <ver> [prebuilt plugin]`. **AE has to be closed**
 when the install step runs (Windows memory-maps the .aex).
 
 vcpkg deps: `openexr`, `imath`, `imgui` (with `docking-experimental`
@@ -236,24 +240,32 @@ When cutting a release:
 
 1. **README.md** — keep the RC callout + "Things I didn't test very
    much" current; the version line names the tag (e.g. `v0.9.0`).
-2. **Build artifacts** — rebuild Win Release `.aex` + Mac Release
-   `.plugin` (Mac `codesign --force --deep --sign -`), zip each with
-   `THIRD_PARTY_LICENSES.txt` into
-   `release/ChaseMaker-vX.Y.Z-{win-x64,mac-arm64}.zip`. The Mac zip
-   must be made **on the Mac** (`zip -r -y` / `ditto`) to preserve
-   the bundle + `_CodeSignature`.
-3. **`release/` is gitignored** (build outputs) — the zips must be
-   force-added: `git add -f release/ChaseMaker-vX.Y.Z-*.zip`. (Same
-   as EXRDemux.)
+2. **Build + package** — rebuild Win Release `.aex` and Mac Release
+   `.plugin` (Mac `codesign --force --deep --sign -`), then run
+   `python scripts/package_iftk.py X.Y.Z` on each machine. It writes
+   `release/iftk/ChaseMaker-X.Y.Z-{win,mac}.zip` in IFTK's layout
+   (`plugins/` + `support/THIRD_PARTY_LICENSES.txt`) and, on Mac,
+   re-checks `codesign -v --strict --deep`. The Mac zip must be made
+   on the Mac (ditto). Copy it back to Windows.
+3. **Test the Mac build in AE** — automatically, no hand testing, via
+   the Mac AE job bridge (see the EXRDemux memory note on it). The
+   chase builder is UI-driven, so the Mac check is a load check
+   (plugin registers, panel + renderer come up).
 4. **Git tag** `vX.Y.Z` on the release commit.
-5. **GitHub Release** — mark **pre-release** for an RC; attach both
-   zips; release notes = summary of commits since the last tag.
-   EXRDemux uses the web UI (no `gh`); ChaseMaker's remote works with
-   `gh` if preferred. David runs all git/tag/push/release steps.
+5. **GitHub Release** — `gh release create vX.Y.Z` with both zips
+   (pre-release for an RC) and notes from the commits since the last
+   tag.
+6. **IFTK** — from the `noschmo-catalog` checkout (pull first):
+   `python scripts/publish.py release chasemaker --version X.Y.Z --mac <mac zip> --win <win zip> --notes "..." --no-push`.
+   Check the two sha256 values in `tools/chasemaker.json` match the
+   local zips, download both assets with the gh token to confirm, then
+   push the catalog. Never change the catalog id `chasemaker`. Guide
+   and preview live in `notes/iftk/` here; copy into the catalog's
+   `guides/` / `publish.py set chasemaker --thumb`.
 
-David drives every git/tag/push/release action himself (see "Working
-with David"); the assistant prepares files, zips, the commit message
-and release notes, but does not run git or gh.
+David OKs every commit, tag, push, GitHub release and IFTK publish
+(he allowed publish.py for his own plugins, 2026-11-19); the assistant
+prepares files, zips, notes and commands, and runs them only on his OK.
 
 ## Source map
 
@@ -349,9 +361,10 @@ this repo's memory directory starts empty:
 - **Verify in AE, not in standalone PNGs.** Standalone
   matplotlib/Pillow overlays haven't been useful for evaluation; use
   AE-native verification (solo layers, label colors, the comp panel).
-- **Automate the dev iteration loop.** After each successful build,
-  copy the fresh `.aex` to AE's plug-ins folder and clear any
-  diagnostic log file. Don't make David do this manually.
+- **Automate the dev iteration loop.** After each successful build
+  David wants to try, run the `deploy` target (overwrites IFTK's copy
+  only) and clear any diagnostic log file. Don't make David do this
+  manually.
 - **Layer selection: name-based, never indices.** Index-based selection
   was the EXtractoR pain point that caused this whole project. Persist
   layer hashes (FNV-1a) of names; re-resolve on every render.
