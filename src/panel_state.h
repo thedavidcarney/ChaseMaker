@@ -635,7 +635,11 @@ struct PanelState {
     // the Sources tab whenever no scan is in flight (StartScan
     // refuses re-entry while scanning, so we serialise). Guarded by
     // `mu`.
-    struct PendingRescan { uint32_t id; std::string path; int frame; };
+    // id 0 = add as a new source. `hint` = AddSourcePath's
+    // animation_hint (multi-selected Project-panel items carry AE's
+    // still/sequence import).
+    struct PendingRescan { uint32_t id; std::string path; int frame;
+                           int hint = -1; };
     std::vector<PendingRescan>    pending_rescans;
 
     // ---- Movie-source analysis queue ----

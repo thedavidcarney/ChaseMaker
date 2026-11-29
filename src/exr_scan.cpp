@@ -690,6 +690,17 @@ bool SplitSeqName(const std::string& fn, std::string& prefix,
         }
     }
     if (end == std::string::npos) return false;
+    // Version tag, not a frame: 1-3 digits straight after a 'v' that
+    // starts a word (Floor_v2.exr, Floor-V03.exr, v1.exr). Our versions
+    // are v1 / v01 / v001; Blender frame numbers are 4+ digits. Without
+    // this, Floor_v1 / v2 / v3 read as a 3-frame sequence. A 'v' run of
+    // 4+ digits (Blender's Floor_v1 + 0001 = Floor_v10001) stays a frame
+    // run — the consecutive-run cut keeps those versions apart.
+    if (end - beg <= 3 && beg >= 1 &&
+        (fn[beg - 1] == 'v' || fn[beg - 1] == 'V') &&
+        (beg == 1 ||
+         !std::isalpha(static_cast<unsigned char>(fn[beg - 2]))))
+        return false;
     prefix = fn.substr(0, beg);
     suffix = fn.substr(end);
     return true;

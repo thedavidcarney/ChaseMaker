@@ -4,6 +4,7 @@
 #include "exr_scan.h"   // IncludeSkippedLayer for the Skipped section
 #include "chase_gen.h"
 #include "session_io.h"
+#include "version_check.h"
 
 #include <algorithm>
 #include <cctype>
@@ -424,7 +425,11 @@ void DrawPreviewSizeButtons(PanelState* state, bool scanning)
             // one per frame (StartScan refuses re-entry while one is
             // running, so we serialise via pending_rescans).
             std::lock_guard<std::mutex> lk(state->mu);
-            state->pending_rescans.clear();
+            // Keep queued new adds (id 0: drops / project items).
+            state->pending_rescans.erase(std::remove_if(
+                state->pending_rescans.begin(), state->pending_rescans.end(),
+                [](const PanelState::PendingRescan& q) { return q.id != 0; }),
+                state->pending_rescans.end());
             for (const Source& s : state->sources) {
                 if (s.path.empty()) continue;
                 state->pending_rescans.push_back(
@@ -1241,8 +1246,9 @@ void DrawSourcesTab(PanelState* state, FrameSnapshot& snap)
         state->last_status = "Adding active project item...";
     }
     if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Adds the footage item currently selected in AE's "
-                          "Project panel. Stills come in as one light; movies "
+        ImGui::SetTooltip("Adds the footage items selected in AE's "
+                          "Project panel (select several to add them all). "
+                          "Stills come in as one light; movies "
                           "and image sequences come in as loop-mode animation "
                           "(read from the item — no checkbox needed).");
     }
@@ -1256,26 +1262,6 @@ void DrawSourcesTab(PanelState* state, FrameSnapshot& snap)
                            "%s", snap.last_error.c_str());
     }
 
-    // Drain the "Rescan all" queue one source per frame. StartScan
-    // refuses re-entry while another scan is in flight, so we wait
-    // for the current scan to finish before kicking the next.
-    if (!snap.scanning) {
-        PanelState::PendingRescan p;
-        bool have = false;
-        {
-            std::lock_guard<std::mutex> lk(state->mu);
-            if (!state->pending_rescans.empty()) {
-                p = state->pending_rescans.front();
-                state->pending_rescans.erase(
-                    state->pending_rescans.begin());
-                have = true;
-            }
-        }
-        if (have) {
-            exr_scan::AddSourcePath(p.path, state, /*append=*/true,
-                                    p.id, p.frame);
-        }
-    }
 
     // Project settings — the ONE frame rate used by EVERY chase
     // (preview + AE build). Auto-seeded from the active AE comp until
@@ -1337,7 +1323,11 @@ void DrawSourcesTab(PanelState* state, FrameSnapshot& snap)
             ImGui::BeginDisabled(disabled);
             if (ImGui::Button("Rescan all")) {
                 std::lock_guard<std::mutex> lk(state->mu);
-                state->pending_rescans.clear();
+                // Keep queued new adds (id 0: drops / project items).
+            state->pending_rescans.erase(std::remove_if(
+                state->pending_rescans.begin(), state->pending_rescans.end(),
+                [](const PanelState::PendingRescan& q) { return q.id != 0; }),
+                state->pending_rescans.end());
                 for (const Source& s : state->sources) {
                     if (s.path.empty()) continue;
                     state->pending_rescans.push_back(
@@ -4231,6 +4221,28 @@ void DrawReviewTab(PanelState* state, const FrameSnapshot& snap,
         ImGui::SameLine();
         ImVec4 col = ImColor(ColorForId(c.chase_id)).Value;
         ImGui::TextColored(col, "%s", c.name.c_str());
+        // Delete without hunting for the tab's small X: same confirm
+        // modal (drawn after the tab bar), armed the same way.
+        {
+            const char* del = "Delete";
+            const float del_w = ImGui::CalcTextSize(del).x +
+                                ImGui::GetStyle().FramePadding.x * 2.f;
+            ImGui::SameLine();
+            const float right = cell_min.x + draw_w - del_w;
+            if (ImGui::GetCursorScreenPos().x < right)
+                ImGui::SetCursorScreenPos(
+                    ImVec2(right, ImGui::GetCursorScreenPos().y));
+            ImGui::PushStyleColor(ImGuiCol_Button,
+                                  ImVec4(0.62f, 0.16f, 0.16f, 1.f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered,
+                                  ImVec4(0.78f, 0.22f, 0.22f, 1.f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive,
+                                  ImVec4(0.90f, 0.28f, 0.28f, 1.f));
+            if (ImGui::SmallButton(del)) state->chase_pending_close_index = k;
+            ImGui::PopStyleColor(3);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Delete \"%s\" (asks first).", c.name.c_str());
+        }
 
         // Per-chase tweaks, right under the preview, so a pass over a
         // generated set doesn't mean opening each one. Which controls
@@ -4742,6 +4754,28 @@ void RenderFrame(PanelState* state, float w, float h, void* host_view,
     if (w < 1.f) w = 1.f;
     if (h < 1.f) h = 1.f;
 
+    // Drain the scan queue (Rescan all, multi-file drops, multi-select
+    // Project-panel adds) one source at a time, whatever tab is shown.
+    // StartScan refuses re-entry while another scan is in flight, so
+    // wait for the current scan to finish before kicking the next.
+    if (!state->scanning.load()) {
+        PanelState::PendingRescan p;
+        bool have = false;
+        {
+            std::lock_guard<std::mutex> lk(state->mu);
+            if (!state->pending_rescans.empty()) {
+                p = state->pending_rescans.front();
+                state->pending_rescans.erase(
+                    state->pending_rescans.begin());
+                have = true;
+            }
+        }
+        if (have) {
+            exr_scan::AddSourcePath(p.path, state, /*append=*/true,
+                                    p.id, p.frame, p.hint);
+        }
+    }
+
     // Keyboard shortcuts must run BEFORE we capture the frame's snap
     // so an undo this frame surfaces in the panel immediately. Skip
     // while an InputText has focus so Ctrl+Z inside a text field
@@ -4800,9 +4834,31 @@ void RenderFrame(PanelState* state, float w, float h, void* host_view,
 
     FrameSnapshot snap = TakeSnapshot(state);
 
+    // Team "out of date" check: a full-width red (out of date / kept
+    // back) or amber (test build) bar at the very top; when current,
+    // just the version in the grey info line below.
+    version_check::Begin();
+    const version_check::Line ver = version_check::Get();
+    if (ver.level != version_check::Level::Quiet) {
+        const ImVec4 bg = ver.level == version_check::Level::Alert
+            ? ImVec4(0.78f, 0.10f, 0.10f, 1.f)
+            : ImVec4(0.85f, 0.55f, 0.05f, 1.f);
+        const ImVec2 p0 = ImGui::GetCursorScreenPos();
+        const float bar_h = ImGui::GetTextLineHeight() + 10.f;
+        ImGui::GetWindowDrawList()->AddRectFilled(
+            p0, ImVec2(p0.x + ImGui::GetContentRegionAvail().x, p0.y + bar_h),
+            ImGui::GetColorU32(bg), 3.f);
+        ImGui::SetCursorScreenPos(ImVec2(p0.x + 8.f, p0.y + 5.f));
+        ImGui::TextColored(ImVec4(1.f, 1.f, 1.f, 1.f), "%s", ver.text.c_str());
+        ImGui::SetCursorScreenPos(ImVec2(p0.x, p0.y + bar_h + 4.f));
+        ImGui::Dummy(ImVec2(0.f, 0.f));
+    }
+
     DrawSessionToolbar(state, snap);
     ImGui::Separator();
-    ImGui::TextDisabled("Panel: %.0f x %.0f  •  %s",
+    ImGui::TextDisabled("%s  •  Panel: %.0f x %.0f  •  %s",
+                        ver.level == version_check::Level::Quiet
+                            ? ver.text.c_str() : "ChaseMaker",
                         w, h, backend_label ? backend_label : "");
     ImGui::Spacing();
 
@@ -4930,6 +4986,10 @@ void RenderFrame(PanelState* state, float w, float h, void* host_view,
                 std::lock_guard<std::mutex> lk(state->mu);
                 if (idx >= 0 && idx < (int)state->chases.size()) {
                     state->chases.erase(state->chases.begin() + idx);
+                    // Deleting from Review can remove a chase left of
+                    // the active one; keep the active chase selected.
+                    if (state->active_chase_index > idx)
+                        --state->active_chase_index;
                     if (state->active_chase_index >=
                         (int)state->chases.size())
                     {

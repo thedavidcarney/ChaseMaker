@@ -12,6 +12,7 @@
 
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
 #include <string>
 #include <thread>
 
@@ -76,6 +77,34 @@ TEST(picked_frame_of_real_sequence_is_scanned)
     CHECK(EndsWith(r.scan_path, "Seq_0002.exr"));
     CHECK_EQ(r.scan_frame, 1);
     CHECK_EQ(r.frame_count, 3);
+}
+
+// Wall_v1.exr / Wall_v2.exr / Wall_v3.exr (version, no frame number):
+// consecutive digits, but a short run after a 'v' is a version tag, so
+// the picked file is a still — not a 3-frame sequence.
+TEST(short_v_digits_are_versions_not_frames)
+{
+    const char* dir = ReloadDir();
+    if (!dir) { th::Skip("CHASEMAKER_TEST_RELOAD_DIR not set"); return; }
+    namespace fs = std::filesystem;
+    const fs::path src = fs::path(dir) / "versioned_siblings";
+    for (const char* pad : { "", "0" }) {
+        const fs::path tmp = fs::path(CM_TEST_TMP) /
+            (std::string("short_versions") + pad);
+        fs::remove_all(tmp);
+        fs::create_directories(tmp);
+        for (int v = 1; v <= 3; ++v) {
+            fs::copy_file(src / ("Wall_v" + std::to_string(v) + "0001.exr"),
+                          tmp / ("Wall_v" + std::string(pad) +
+                                 std::to_string(v) + ".exr"));
+        }
+        const std::string pick = std::string("Wall_v") + pad + "3.exr";
+        const Scanned r = Scan((tmp / pick).string());
+        CHECK(EndsWith(r.scan_path, pick));
+        CHECK_EQ(r.frame_count, 1);
+        CHECK(r.has_layer_d);
+        fs::remove_all(tmp);
+    }
 }
 
 TEST(underscore_versions_stay_separate)

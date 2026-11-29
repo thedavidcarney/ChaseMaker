@@ -80,6 +80,7 @@ add_library(ChaseMaker MODULE
     src/ae_build.cpp
     src/chase_gen.cpp
     src/panel_ui.cpp
+    src/version_check.cpp
     "${AE_SDK_UTIL}/AEGP_SuiteHandler.cpp"
     "${AE_SDK_UTIL}/AEFX_SuiteHelper.c"
     "${AE_SDK_UTIL}/MissingSuiteError.cpp"
@@ -104,6 +105,17 @@ target_include_directories(ChaseMaker PRIVATE
     "${CMAKE_BINARY_DIR}/generated"
 )
 add_dependencies(ChaseMaker chase_maker_build_stamp)
+
+# Release version for the team "out of date" check (src/version_check.cpp).
+# Set it ONLY for release builds, equal to the version given to IFTK:
+#   cmake --preset win-x64-release -DCHASEMAKER_RELEASE_VERSION=0.9.3
+# Empty = dev build: no check, no warning, never goes online.
+set(CHASEMAKER_RELEASE_VERSION "" CACHE STRING
+    "Release version built in for the IFTK update check (empty = dev build)")
+if(CHASEMAKER_RELEASE_VERSION)
+    set_source_files_properties(src/version_check.cpp PROPERTIES
+        COMPILE_DEFINITIONS "IFTK_RELEASE_VERSION=\"${CHASEMAKER_RELEASE_VERSION}\"")
+endif()
 
 target_link_libraries(ChaseMaker PRIVATE
     OpenEXR::OpenEXR

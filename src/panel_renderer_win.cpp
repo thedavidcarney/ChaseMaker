@@ -179,13 +179,19 @@ public:
     // file paths. Each path becomes a new source via the existing scan.
     void OnDroppedFiles(const std::vector<std::string>& paths)
     {
-        for (const auto& p : paths) {
-            if (p.empty()) continue;
-            exr_scan::AddSourcePath(p, i_state, /*append=*/true, /*source_id=*/0);
-        }
-        // Status update so user sees feedback even if scan is queued.
+        // Queued, not scanned here: StartScan refuses a second EXR scan
+        // while one runs, so a multi-file drop used to add only the
+        // first. panel_ui::RenderFrame drains the queue one at a time.
         if (!paths.empty() && i_state) {
             std::lock_guard<std::mutex> lk(i_state->mu);
+            for (const auto& p : paths) {
+                if (p.empty()) continue;
+                PanelState::PendingRescan q;
+                q.id = 0;
+                q.path = p;
+                q.frame = -1;
+                i_state->pending_rescans.push_back(std::move(q));
+            }
             i_state->last_status = "Dropped " + std::to_string(paths.size()) +
                                    " file(s) — scanning...";
             i_state->last_error.clear();

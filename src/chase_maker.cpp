@@ -28,6 +28,7 @@
 #include "ae_build.h"
 #include "chase_maker_build_stamp.h"   // CM_BUILD_STAMP
 #include "diag_log.h"                  // CM_DIAG_LOG load-path tracing
+#include "version_check.h"
 
 #include <cstdio>
 
@@ -145,6 +146,14 @@ public:
         if (err != A_Err_NONE) throw err;
         CM_DIAG_LOG("ctor: idle hook registered");
 
+        // AE quit: join the version-check fetch thread if it's still
+        // running (a joinable std::thread destroyed at exit = terminate).
+        err = i_sp.RegisterSuite5()->AEGP_RegisterDeathHook(
+            i_plugin_id,
+            &ChaseMakerPlugin::S_DeathHook,
+            nullptr);
+        if (err != A_Err_NONE) throw err;
+
         // Tell AE we own a panel under this match name. AE will call
         // S_CreatePanelHook the first time the panel becomes visible.
         err = i_panel_suiteP->AEGP_RegisterCreatePanelHook(
@@ -188,6 +197,12 @@ private:
         A_Err err = self->i_panel_suiteP->AEGP_ToggleVisibility(kChaseMakerMatchName);
         if (handledPB) *handledPB = TRUE;
         return err;
+    }
+
+    static A_Err S_DeathHook(AEGP_GlobalRefcon, AEGP_DeathRefcon)
+    {
+        version_check::Shutdown();
+        return A_Err_NONE;
     }
 
     static A_Err S_IdleHook(

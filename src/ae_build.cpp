@@ -346,27 +346,6 @@ A_Err FindInstalledEffectKey(AEGP_SuiteHandler& sp,
     return A_Err_NONE;
 }
 
-// Sets a float-slider effect-param stream to a single value. Used
-// for Layer Hash Hi / Lo. The param is CANNOT_TIME_VARY so a plain
-// SetStreamValue is correct (no keyframe).
-A_Err SetEffectFloatParam(AEGP_SuiteHandler& sp,
-                          AEGP_PluginID plugin_id,
-                          AEGP_EffectRefH effect,
-                          PF_ParamIndex param_index,
-                          double value)
-{
-    AEGP_StreamRefH stream = nullptr;
-    A_Err err = sp.StreamSuite6()->AEGP_GetNewEffectStreamByIndex(
-        plugin_id, effect, param_index, &stream);
-    if (err || !stream) return err ? err : A_Err_GENERIC;
-    AEGP_StreamValue2 val{};
-    val.streamH = stream;
-    val.val.one_d = value;
-    err = sp.StreamSuite6()->AEGP_SetStreamValue(plugin_id, stream, &val);
-    sp.StreamSuite6()->AEGP_DisposeStream(stream);
-    return err;
-}
-
 // Find an effect param stream whose display name contains a given
 // substring. Used to locate "Gamma Correction" inside the Exposure
 // effect without having to hardcode its param index (which varies).
@@ -398,6 +377,28 @@ A_Err FindEffectStreamByDisplayName(AEGP_SuiteHandler& sp,
         sp.StreamSuite6()->AEGP_DisposeStream(s);
     }
     return A_Err_NONE;
+}
+
+// Sets a float-slider effect param, found BY NAME, to a single value.
+// Used for EXRDemux's Layer Hash Hi / Lo. Never by index: EXRDemux
+// may add params ahead of them (e.g. a version strip), and a stale
+// index silently writes the hash into the wrong param. The param is
+// CANNOT_TIME_VARY so a plain SetStreamValue is correct (no keyframe).
+A_Err SetEffectFloatParam(AEGP_SuiteHandler& sp,
+                          AEGP_PluginID plugin_id,
+                          AEGP_EffectRefH effect,
+                          const std::string& param_name,
+                          double value)
+{
+    AEGP_StreamRefH stream = nullptr;
+    FindEffectStreamByDisplayName(sp, plugin_id, effect, param_name, &stream);
+    if (!stream) return A_Err_GENERIC;
+    AEGP_StreamValue2 val{};
+    val.streamH = stream;
+    val.val.one_d = value;
+    A_Err err = sp.StreamSuite6()->AEGP_SetStreamValue(plugin_id, stream, &val);
+    sp.StreamSuite6()->AEGP_DisposeStream(stream);
+    return err;
 }
 
 // Convert "frames at fps" to A_Time. duration_in_seconds = frames/fps.
@@ -843,8 +844,8 @@ A_Err BuildOneChase(AEGP_SuiteHandler& sp,
                 const uint32_t h32 = FNV1a32(demux_name);
                 const double hi = static_cast<double>((h32 >> 16) & 0xFFFF);
                 const double lo = static_cast<double>(h32 & 0xFFFF);
-                SetEffectFloatParam(sp, ctx.plugin_id, effect, 3, hi);
-                SetEffectFloatParam(sp, ctx.plugin_id, effect, 4, lo);
+                SetEffectFloatParam(sp, ctx.plugin_id, effect, "Layer Hash Hi", hi);
+                SetEffectFloatParam(sp, ctx.plugin_id, effect, "Layer Hash Lo", lo);
                 sp.EffectSuite5()->AEGP_DisposeEffect(effect);
             }
         }
@@ -2134,50 +2135,82 @@ void AddActiveProjectItem(PanelState* state)
     if (!state || !state->pica_basicP) return;
     AEGP_SuiteHandler sp(reinterpret_cast<SPBasicSuite*>(state->pica_basicP));
 
-    AEGP_ItemH item = nullptr;
-    if (sp.ItemSuite9()->AEGP_GetActiveItem(&item) || !item) {
-        std::lock_guard<std::mutex> lk(state->mu);
+    // Every footage item selected in the Project panel, in project
+    // order; the active item alone when nothing is selected.
+    std::vector<AEGP_ItemH> items;
+    AEGP_ProjectH proj = nullptr;
+    if (!sp.ProjSuite6()->AEGP_GetProjectByIndex(0, &proj) && proj) {
+        AEGP_ItemH it = nullptr;
+        sp.ItemSuite9()->AEGP_GetFirstProjItem(proj, &it);
+        while (it) {
+            A_Boolean sel = FALSE;
+            AEGP_ItemType t = AEGP_ItemType_NONE;
+            sp.ItemSuite9()->AEGP_IsItemSelected(it, &sel);
+            sp.ItemSuite9()->AEGP_GetItemType(it, &t);
+            if (sel && t == AEGP_ItemType_FOOTAGE) items.push_back(it);
+            AEGP_ItemH next = nullptr;
+            sp.ItemSuite9()->AEGP_GetNextProjItem(proj, it, &next);
+            it = next;
+        }
+    }
+    if (items.empty()) {
+        AEGP_ItemH item = nullptr;
+        if (sp.ItemSuite9()->AEGP_GetActiveItem(&item) || !item) {
+            std::lock_guard<std::mutex> lk(state->mu);
+            state->last_status =
+                "No Project-panel selection — select footage items first.";
+            return;
+        }
+        AEGP_ItemType type = AEGP_ItemType_NONE;
+        sp.ItemSuite9()->AEGP_GetItemType(item, &type);
+        if (type != AEGP_ItemType_FOOTAGE) {
+            std::lock_guard<std::mutex> lk(state->mu);
+            state->last_status =
+                "Selection isn't footage — select EXR / movie / image items.";
+            return;
+        }
+        items.push_back(item);
+    }
+
+    // Queue them: StartScan refuses a second EXR scan while one runs,
+    // so the Sources tab drains pending_rescans one at a time. How the
+    // artist imported each item (still vs image sequence) decides
+    // animation, so the panel and the AE item agree. Single-light
+    // formats re-find THIS item at analysis time.
+    std::vector<PanelState::PendingRescan> adds;
+    for (AEGP_ItemH item : items) {
+        AEGP_FootageH fh = nullptr;
+        if (sp.FootageSuite5()->AEGP_GetMainFootageFromItem(item, &fh) || !fh)
+            continue;
+        std::string path;
+        AEGP_MemHandle hpath = nullptr;
+        if (!sp.FootageSuite5()->AEGP_GetFootagePath(
+                fh, 0, AEGP_FOOTAGE_MAIN_FILE_INDEX, &hpath) && hpath) {
+            path = MemHandleToString(sp, hpath);   // frees the handle
+        }
+        if (path.empty()) continue;            // solid / placeholder
+        bool dup = false;
+        for (const auto& a : adds) dup = dup || a.path == path;
+        if (dup) continue;
+        A_long num_files = 1, files_per_frame = 1;
+        sp.FootageSuite5()->AEGP_GetFootageNumFiles(fh, &num_files,
+                                                    &files_per_frame);
+        PanelState::PendingRescan p;
+        p.id = 0;
+        p.path = path;
+        p.frame = -1;
+        p.hint = num_files > 1 ? 1 : 0;
+        adds.push_back(std::move(p));
+    }
+    std::lock_guard<std::mutex> lk(state->mu);
+    if (adds.empty()) {
         state->last_status =
-            "No active Project-panel item — select a footage item first.";
+            "Selected items have no file path (solids or placeholders?).";
         return;
     }
-    AEGP_ItemType type = AEGP_ItemType_NONE;
-    sp.ItemSuite9()->AEGP_GetItemType(item, &type);
-    if (type != AEGP_ItemType_FOOTAGE) {
-        std::lock_guard<std::mutex> lk(state->mu);
-        state->last_status =
-            "Active item isn't footage — select an EXR / movie / image item.";
-        return;
-    }
-    AEGP_FootageH fh = nullptr;
-    if (sp.FootageSuite5()->AEGP_GetMainFootageFromItem(item, &fh) || !fh) {
-        std::lock_guard<std::mutex> lk(state->mu);
-        state->last_status = "Could not read the active item's footage.";
-        return;
-    }
-    std::string path;
-    AEGP_MemHandle hpath = nullptr;
-    if (!sp.FootageSuite5()->AEGP_GetFootagePath(
-            fh, 0, AEGP_FOOTAGE_MAIN_FILE_INDEX, &hpath) && hpath) {
-        path = MemHandleToString(sp, hpath);   // frees the handle
-    }
-    if (path.empty()) {
-        std::lock_guard<std::mutex> lk(state->mu);
-        state->last_status =
-            "Active item has no file path (a solid or placeholder?).";
-        return;
-    }
-    // Route by extension exactly like a drop: single-light formats
-    // (movie/still) take the AE-render analysis path — which re-finds
-    // THIS item and reads its STILL/sequence flags + interpretation;
-    // .exr goes to the multilayer OpenEXR scanner. How the artist
-    // imported it (still vs image sequence) decides animation, so the
-    // panel and the AE item agree.
-    A_long num_files = 1, files_per_frame = 1;
-    sp.FootageSuite5()->AEGP_GetFootageNumFiles(fh, &num_files, &files_per_frame);
-    exr_scan::AddSourcePath(path, state, /*append=*/true, /*source_id=*/0,
-                            /*frame_index=*/-1,
-                            /*animation_hint=*/num_files > 1 ? 1 : 0);
+    const size_t n = adds.size();
+    for (auto& a : adds) state->pending_rescans.push_back(std::move(a));
+    state->last_status = "Adding " + std::to_string(n) + " project item(s)...";
 }
 
 } // namespace ae_build
