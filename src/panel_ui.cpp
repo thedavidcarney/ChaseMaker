@@ -236,6 +236,23 @@ FrameSnapshot TakeSnapshot(PanelState* state)
             working_names.insert(L.display_name);
         }
     }
+    // ONE Staging list across every source (David, 2026-12-10). A new
+    // source, a re-included skipped layer or a session load leaves a
+    // light unranked; rank the whole union by the current sort then.
+    const bool multi_source = state->sources.size() > 1;
+    if (multi_source) {
+        bool unranked = false;
+        for (const Source& src : state->sources) {
+            for (const LayerInfo& L : src.layers) {
+                if (L.staging_rank < 0) { unranked = true; break; }
+            }
+            if (unranked) break;
+        }
+        if (unranked) {
+            SortAllSources(*state, state->sort_mode, state->sort_reverse,
+                           state->random_seed);
+        }
+    }
     const auto dedupe_keep = BuildDedupeKeepSet(*state);
     const bool dedupe_on   = state->dedupe_by_name;
     for (const Source& src : state->sources) {
@@ -259,6 +276,12 @@ FrameSnapshot TakeSnapshot(PanelState* state)
             sk.source_id = src.source_id;
             s.skipped.push_back(std::move(sk));
         }
+    }
+    if (multi_source) {
+        std::stable_sort(s.layers.begin(), s.layers.end(),
+            [](const LayerInfo& a, const LayerInfo& b) {
+                return a.staging_rank < b.staging_rank;
+            });
     }
     s.source_summaries.reserve(state->sources.size());
     for (const Source& src : state->sources) {
@@ -330,6 +353,20 @@ void PublishLayerReorder(PanelState* state,
     std::unordered_map<uint32_t, std::vector<std::string>> per_src;
     for (size_t i = 0; i < desired_order.size(); ++i) {
         per_src[desired_source_ids[i]].push_back(desired_order[i]);
+    }
+    // The flat Staging order IS the drag result: rank every row by its
+    // place in it, so a drag can move a light between sources' rows.
+    // Rows hidden by dedupe keep their rank, sorting after.
+    for (Source& src : state->sources) {
+        for (LayerInfo& L : src.layers) {
+            for (size_t i = 0; i < desired_order.size(); ++i) {
+                if (desired_source_ids[i] == src.source_id &&
+                    desired_order[i] == L.display_name) {
+                    L.staging_rank = (int)i;
+                    break;
+                }
+            }
+        }
     }
     for (Source& src : state->sources) {
         auto it = per_src.find(src.source_id);
@@ -2873,7 +2910,10 @@ void DrawChaseEditor(PanelState* state, FrameSnapshot& snap, int chase_index,
     std::vector<float> stage_envelopes(cs.stages.size(), 0.f);
     int   active_stage_top = -1;
     float active_top_env = 0.f;
-    const int hl_loop_frames = SessionAnimates(*state)
+    // ChaseWraps, not SessionAnimates: a self-looping chase (3 Step,
+    // the LR/BT/CO sweeps) wraps on a still scene too, so the highlight
+    // has to wrap the tails the same way the composite does.
+    const int hl_loop_frames = ChaseWraps(cs, *state)
         ? ChaseLoopFrames(cs, *state, fps) : 0;
     for (size_t si = 0; si < cs.stages.size(); ++si) {
         stage_envelopes[si] = ChaseStageEnvelopeAt(
@@ -3696,8 +3736,9 @@ void DrawPackScopeBody(PanelState* state, const FrameSnapshot& snap,
         return 0;
     };
 
-    ImGui::TextDisabled("Five chases: Left to Right, Bottom to Top,\n"
-                        "Center Out, 3 Step Chase, Random.");
+    ImGui::TextDisabled("Five looping chases: LR (left to right),\n"
+                        "BT (bottom to top), CO (center out),\n"
+                        "3 Step Chase, Random.");
     ImGui::Separator();
     // The tags choose WHICH LIGHTS the five chases are built from. They
     // are not a multiplier — ticking six of them gives five chases out
@@ -3911,9 +3952,8 @@ void DrawGeneratePack(PanelState* state, const FrameSnapshot& snap)
     }
     ImGui::EndDisabled();
     if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Create Left to Right, Bottom to Top, Center Out,"
-                          " 3 Step and Random in one go, with timing"
-                          " fitted to this scene.");
+        ImGui::SetTooltip("Create LR, BT, CO, 3 Step and Random in one"
+                          " go, all seamless loops.");
     }
     if (!ImGui::BeginPopup("gen_pack")) return;
     DrawPackScopeBody(state, snap, true);
@@ -4279,7 +4319,13 @@ void DrawReviewTab(PanelState* state, const FrameSnapshot& snap,
                     if (k < (int)state->chases.size()) {
                         Chase& rc = state->chases[k];
                         ApplyHitPreset(rc.timing, hit);
-                        if (!rc.random_scatter && rc.desired_stage_count > 0) {
+                        if (IsLoopingSweep(rc) && !SessionAnimates(*state)) {
+                            // A sweep's offset always follows the hit:
+                            // back to that hit's default (David,
+                            // 2026-12-10), so the team stays consistent.
+                            rc.timing.step_duration =
+                                DefaultSweepOffset(rc.timing);
+                        } else if (!rc.random_scatter && rc.desired_stage_count > 0) {
                             // The spacing is its own knob, so a tweaked
                             // one survives a hit change. Only clamp it:
                             // spacing longer than the hit would leave
@@ -4437,6 +4483,34 @@ void DrawReviewTab(PanelState* state, const FrameSnapshot& snap,
                             "Which beat each tag starts its own\n"
                             "3 Step on. Kept balanced either way.");
                     }
+                } else if (IsLoopingSweep(c) && !SessionAnimates(*state)) {
+                    // A looping sweep's one knob: frames until the next
+                    // light fires. The loop is stages * offset, so the
+                    // same offset reads the same on 8 lights or 80.
+                    // Whole frames, 1 .. 75% of the hit.
+                    float off = c.timing.step_duration;
+                    const float off_max = SweepOffsetMax(c.timing.duration);
+                    const float off_def = DefaultSweepOffset(c.timing);
+                    if (CellSlider("offset", off, 1.f, off_max,
+                                   "next after %.0f f", 1.f, off_def, ctl_w)) {
+                        std::lock_guard<std::mutex> lk(state->mu);
+                        if (k < (int)state->chases.size()) {
+                            Chase& rc = state->chases[k];
+                            rc.timing.step_duration =
+                                ClampSweepOffset(off, rc.timing.duration);
+                        }
+                    }
+                    if (ImGui::IsItemHovered()) {
+                        const int n_st = (int)c.stages.size();
+                        ImGui::SetTooltip(
+                            "Frames until the next light fires.\n"
+                            "Loop: %d stages x %.0f f = %d f (%.1f s),\n"
+                            "seamless. %.0f f is this hit's default;\n"
+                            "changing the hit resets it. Max %.0f f.",
+                            n_st, c.timing.step_duration, loop_now,
+                            loop_now / (fps > 1.f ? fps : 30.f),
+                            off_def, off_max);
+                    }
                 } else if (loop_now <= 0) {
                     const int n_st = (int)c.stages.size();
                     float clip = ((n_st > 1 ? n_st - 1 : 1) *
@@ -4577,7 +4651,7 @@ void DrawExportPrefixDialog(PanelState* state, const FrameSnapshot& snap)
     // Show the actual name that will come out, built the same way the
     // builder builds it — a prefix that reads fine can still produce a
     // name the artist didn't expect.
-    std::string sample_chase = "LeftToRight";
+    std::string sample_chase = "LR";
     if (!all && state->export_pending_index >= 0 &&
         state->export_pending_index < (int)snap.chases.size()) {
         sample_chase = CompactExportName(
@@ -4594,7 +4668,7 @@ void DrawExportPrefixDialog(PanelState* state, const FrameSnapshot& snap)
     ImGui::Spacing();
     ImGui::TextDisabled("Comps will be named:");
     if (state->export_split_groups) {
-        ImGui::Text("  %s_<Group>_v1", base.c_str());
+        ImGui::Text("  %s<Group>_v1", base.c_str());
         ImGui::Text("  %s_v1", base.c_str());
         ImGui::TextDisabled("  (one per lightgroup, plus the assemble comp)");
     } else {
@@ -4712,9 +4786,9 @@ void DrawSessionToolbar(PanelState* state, const FrameSnapshot& snap)
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip(
             "One comp per lightgroup —\n"
-            "  Prefix_LeftToRight_Spotlights_v1\n"
+            "  USC_CurtainsLRSpotLights_v1\n"
             "plus an assemble comp that stacks them with Lighten:\n"
-            "  Prefix_LeftToRight_v1\n"
+            "  USC_CurtainsLR_v1\n"
             "Export only. The chases themselves are unchanged.");
     }
     {

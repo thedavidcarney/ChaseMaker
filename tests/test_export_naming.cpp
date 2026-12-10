@@ -1,9 +1,10 @@
 // Delivery comp names.
 //
-// David's convention (2026-09-09): "USC_CatTowers_LeftToRight_v1" —
-// prefix, then the chase, lowercase v, no leading zeros. With Split
-// Lightgroups on, the per-group comps take another underscore-separated
-// part: "USC_CatTowers_LeftToRight_Spotlights_v1".
+// David's convention: Screen_ContentDescription_vN. The prefix, the
+// chase and (Split Lightgroups) the group run together with NO extra
+// underscores — "USC_CurtainsLR_v1", "USC_CurtainsLRSpotLights_v1"
+// (2026-09-10 for the chase, 2026-12-10 for the group). Lowercase v,
+// no leading zeros.
 //
 // Only the name COMPACTION is testable here; the versioning and the
 // split live in ae_build.cpp, which needs a real AE.
@@ -67,7 +68,8 @@ TEST(edge_shapes_do_not_produce_stray_separators)
 // already carries its own underscores. David, correcting me
 // 2026-09-10: "there should be no underscore between our provided name
 // and the chase so it should be USC_Curtains3StepChase_v1". The
-// LIGHTGROUP part is underscore-separated.
+// LIGHTGROUP part joins on the same way (David, 2026-12-10: "No extra
+// underscores").
 TEST(the_delivery_name_reads_as_david_wrote_it)
 {
     const std::string prefix = "USC_Curtains";
@@ -78,6 +80,8 @@ TEST(the_delivery_name_reads_as_david_wrote_it)
              std::string("USC_Curtains3StepChase_v1"));
 
     const std::string group = CompactExportName("Spot lights");
-    CHECK_EQ(prefix + chase + "_" + group + "_v1",
-             std::string("USC_Curtains3StepChase_SpotLights_v1"));
+    CHECK_EQ(prefix + chase + group + "_v1",
+             std::string("USC_Curtains3StepChaseSpotLights_v1"));
+    CHECK_EQ(prefix + CompactExportName("LR") + group + "_v1",
+             std::string("USC_CurtainsLRSpotLights_v1"));
 }

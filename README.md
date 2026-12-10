@@ -7,7 +7,7 @@ light-pass workflow; its render-side companion is
 
 > ## ⚠️ 1.0 release candidate — gather team feedback before production
 >
-> **v0.9.2 is the 1.0 release candidate, aimed at AE 2026.** The full
+> **v0.9.3 is the 1.0 release candidate, aimed at AE 2026.** The full
 > pipeline (scan → organize → sequence → build comps in AE) works on
 > Windows x64 and macOS arm64, but it wants broad real-show testing
 > before it's called v1. Use it on real work and send feedback.
@@ -36,6 +36,10 @@ A dockable panel inside After Effects (**Window → Chase Maker**) that:
   reshaped — timing only moves when lights fire, and a light that
   fires again before its last hit ends overlaps it instead of cutting
   it off.
+- Builds every generated chase (LR, BT, CO, 3 Step, Random) as a
+  **seamless loop**: a sweep's loop is its stage count times the
+  offset (frames until the next light fires), with the last hits'
+  tails wrapped round to the start.
 - For animated sequence sources, builds a **seamless loop** the exact
   length of the source — footage time-locked, with each light's
   firings baked across the loop point so it loops cleanly with the
@@ -53,7 +57,7 @@ elsewhere. Chase Maker only builds the chase structure.
 
 ## Things I didn't test very much
 
-- AE versions other than 2025 and 2026. v0.9.2 builds and installs
+- AE versions other than 2025 and 2026. v0.9.3 builds and installs
   on Win x64 + macOS arm64 for AE 2025 and 2026; AE 2025 has the most
   mileage, broad AE 2026 real-comp testing is exactly what this RC is
   for.

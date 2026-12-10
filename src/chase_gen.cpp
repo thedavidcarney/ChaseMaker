@@ -1035,9 +1035,11 @@ struct PackEntry {
 // Top is the Top-to-Bottom template reversed; no separate reverse
 // comps are emitted (the server handles direction).
 const PackEntry kStandardPack[] = {
-    { "Left to Right", 0, false },
-    { "Bottom to Top", 1, true  },
-    { "Center Out",    2, false },
+    // Short names everywhere, panel and comps alike (David,
+    // 2026-12-10): LR / BT / CO. 3 Step and Random keep theirs.
+    { "LR",            0, false },
+    { "BT",            1, true  },
+    { "CO",            2, false },
     { "3 Step Chase",  3, false },
     { "Random",        4, false },
 };
@@ -1140,6 +1142,26 @@ void SortAllSources(PanelState& state, SortMode mode, bool reverse,
                 break;
             }
         }
+    }
+
+    // Rank every light in ONE list across all sources, for the Staging
+    // table (David, 2026-12-10). Sorting a union of copies keeps each
+    // source's own vector as it is; only the ranks are written back.
+    std::vector<LayerInfo> all;
+    std::vector<LayerInfo*> owner;
+    for (auto& src : state.sources) {
+        for (auto& L : src.layers) {
+            LayerInfo c = L;
+            c.source_id = src.source_id;
+            // Index back to the original, smuggled through the rank.
+            c.staging_rank = (int)owner.size();
+            owner.push_back(&L);
+            all.push_back(std::move(c));
+        }
+    }
+    SortLayers(all, mode, reverse, seed, &state, 0);
+    for (size_t i = 0; i < all.size(); ++i) {
+        owner[(size_t)all[i].staging_rank]->staging_rank = (int)i;
     }
 }
 
@@ -1341,12 +1363,18 @@ int GenerateStandardPack(PanelState& state,
                 c.timing = FitChunkedTiming(static_cast<int>(c.stages.size()),
                                             stage_loop_frames, c.loop_cycles,
                                             fps, c.timing, sweep_seconds);
-            } else {
-                // A sweep's knob is how long the clip runs; the stagger
-                // between lights falls out of it.
+            } else if (stage_loop_frames > 0) {
+                // Animated scene: the source's loop owns the spacing.
+                c.loops = true;
                 c.timing = FitSweepTiming(static_cast<int>(c.stages.size()),
                                           stage_loop_frames, c.loop_cycles,
                                           fps, c.timing, sweep_seconds);
+            } else {
+                // Still scene: a seamless loop of stages * offset, the
+                // offset defaulting from the hit (David, 2026-12-10).
+                c.loops = true;
+                c.loop_cycles = 1;
+                c.timing.step_duration = DefaultSweepOffset(c.timing);
             }
         }
 
@@ -1365,6 +1393,18 @@ void ApplyHitPreset(ChaseTiming& t, int index)
     // are separate decisions and must survive changing the hit.
     t.duration = kHitPresets[index].duration;
     t.attack   = kHitPresets[index].attack;
+}
+
+float DefaultSweepOffset(const ChaseTiming& t)
+{
+    return ClampSweepOffset(kSweepOffsetDefault[NearestHitPreset(t)],
+                            t.duration);
+}
+
+bool IsLoopingSweep(const Chase& c)
+{
+    return c.loops && !c.random_scatter && !c.manual_stages &&
+           c.desired_stage_count == 0;
 }
 
 int NearestHitPreset(const ChaseTiming& t)

@@ -135,6 +135,12 @@ std::string SkipReason(const std::string& display)
         // of the 2026 season).
         { "denoising specular albedo", "denoise data" },
         { "denoising roughness",       "denoise data" },
+        // Blender data passes: distance/orientation, not light. Mist is
+        // the team's stylistic pass and was turning up as a "light"
+        // (David, 2026-11-07). Exact names only, like the rest.
+        { "mist",             "data pass"    },
+        { "depth",            "data pass"    },
+        { "normal",           "data pass"    },
     };
     for (const Rule& r : kExact) {
         if (tail == r.name || low == r.name) return r.why;

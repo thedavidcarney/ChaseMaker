@@ -276,3 +276,16 @@ TEST(skipped_passes_produce_no_scenery_hint)
         CHECK(exr_scan::EnvironmentHint(n).empty());
     }
 }
+
+// Blender's data passes are not lights (David, 2026-11-07: Mist was
+// turning up in Staging). Bare and view-layer-qualified.
+TEST(skip_reason_catches_blender_data_passes)
+{
+    CHECK(!SkipReason("Mist").empty());
+    CHECK(!SkipReason("ViewLayer.Mist").empty());
+    CHECK(!SkipReason("Depth").empty());
+    CHECK(!SkipReason("ViewLayer.Normal").empty());
+    // Exact names only: a light that merely mentions one is a light.
+    CHECK(SkipReason("Mist_Uplight").empty());
+    CHECK(SkipReason("NormalStrip_A").empty());
+}

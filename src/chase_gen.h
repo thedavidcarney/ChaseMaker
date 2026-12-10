@@ -10,6 +10,7 @@
 
 #include "build_math.h"
 
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -76,9 +77,47 @@ inline const HitPreset kHitPresets[] = {
 inline constexpr int kHitPresetCount = 4;
 inline constexpr int kDefaultHitPreset = 1;      // Hit 30
 
+// ===== Sweep offset (LR / BT / CO) ====================================
+//
+// Sweeps loop seamlessly (David, 2026-12-10): one cycle is
+// stages * offset, the last tails wrap round to frame 0, no rest
+// between passes. The artist's only knob is the OFFSET, frames until
+// the next light fires, so an 8-light and an 80-light scene read the
+// same across the team. Its default follows the hit (David's numbers),
+// and changing the hit resets it to that hit's default.
+inline constexpr float kSweepOffsetDefault[kHitPresetCount] = {
+    3.f,    // Hit 15
+    3.f,    // Hit 30
+    8.f,    // Hit 60
+    12.f,   // Hit 90
+};
+
+// Whole frames: 1 .. 75% of the hit (floored). Past that the scene
+// starts going dark between lights.
+inline float SweepOffsetMax(float hit_duration)
+{
+    const float m = std::floor(hit_duration * 0.75f);
+    return (m < 1.f) ? 1.f : m;
+}
+
+inline float ClampSweepOffset(float offset, float hit_duration)
+{
+    float o = std::round(offset);
+    if (o < 1.f) o = 1.f;
+    const float hi = SweepOffsetMax(hit_duration);
+    return (o > hi) ? hi : o;
+}
+
 // Set the hit shape, leaving pacing and look (step, opacity, gamma)
 // untouched.
 void ApplyHitPreset(ChaseTiming& t, int index);
+
+// The default offset for whichever hit `t` carries.
+float DefaultSweepOffset(const ChaseTiming& t);
+
+// A pack sweep: one of the looping LR / BT / CO chases whose knob is
+// the offset (not 3 Step, not Random, not hand-arranged).
+bool IsLoopingSweep(const Chase& c);
 
 // Which preset a timing is closest to, for showing the current choice.
 int NearestHitPreset(const ChaseTiming& t);

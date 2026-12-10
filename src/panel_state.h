@@ -86,6 +86,13 @@ struct LayerInfo {
     // (source_id, hash) LayerRefs per row. Equals the owning
     // Source's `source_id`.
     uint32_t    source_id = 0;
+
+    // Position in the ONE Staging list across every source (David,
+    // 2026-12-10: per-source grouping was confusing). Set by
+    // SortAllSources and by a drag-reorder; -1 = not ranked yet, which
+    // makes the next snapshot re-sort the whole union. NOT persisted.
+    // Only consulted when more than one source is loaded.
+    int         staging_rank = -1;
 };
 
 struct SkippedLayer {
@@ -1142,11 +1149,17 @@ inline void SortLayers(std::vector<LayerInfo>& layers,
         const float dx = L.cx - 0.5f, dy = L.cy - 0.5f;
         return dx * dx + dy * dy;
     };
+    // A union across sources (the Staging list) carries each layer's
+    // own source_id; a single source's own vector may not, so fall back
+    // to the caller's.
+    auto sid_of = [&](const LayerInfo& L) {
+        return L.source_id ? L.source_id : source_id;
+    };
     auto effective_xy = [&](const LayerInfo& L, float& x, float& y) {
         x = L.cx; y = L.cy;
         if (!state) return;
         for (const auto& po : state->position_overrides) {
-            if (po.layer.source_id == source_id &&
+            if (po.layer.source_id == sid_of(L) &&
                 po.layer.fnv1a_hash == L.fnv1a_hash)
             {
                 x = po.cx; y = po.cy;
@@ -1159,7 +1172,7 @@ inline void SortLayers(std::vector<LayerInfo>& layers,
         std::string best;
         for (const auto& t : state->tags) {
             for (const auto& m : t.members) {
-                if (m.source_id == source_id &&
+                if (m.source_id == sid_of(L) &&
                     m.fnv1a_hash == L.fnv1a_hash)
                 {
                     if (best.empty() || t.name < best) best = t.name;

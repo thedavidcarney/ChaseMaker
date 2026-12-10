@@ -1129,7 +1129,10 @@ A_Err BuildChaseSplit(AEGP_SuiteHandler& sp, const Chase& chase,
     group_comps.reserve(groups.size());
     for (const LightGroup& g : groups) {
         AEGP_ItemH item = nullptr;
-        const std::string name = chase_base + "_" + g.name;
+        // No extra underscores (David, 2026-12-10): the lightgroup joins
+        // the content description like the chase does —
+        // "USC_CurtainsLRSpotLights_v1". Only the _vN suffix is split.
+        const std::string name = chase_base + g.name;
         const A_Err e = BuildOneChase(sp, chase, ctx, &g.refs, name, &item);
         if (e) return e;
         if (item) group_comps.push_back(item);

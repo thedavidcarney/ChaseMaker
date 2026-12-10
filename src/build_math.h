@@ -87,11 +87,15 @@ inline double BezierY(double x, double x0, double y0, double x1, double y1,
 // One hit, 0..1, at `local` frames after it fires: rise over `attack`,
 // hold at the peak for `hold`, fall over `duration - attack`, zero
 // outside. With an ease, the peak is approached and left at speed 0 —
-// the curve AE plays for the preset's keys. The linear side's handle
-// is modelled a third of the way along the chord — an assumption about
-// AE's mixed linear/bezier segment, NOT yet checked against AE's own
-// valueAtTime. The comp is exact regardless (AE draws it from the
-// baked keys); only the panel preview leans on this.
+// the curve AE plays for the preset's keys. The LINEAR side of the
+// mixed segment is the stored ease AE puts on a linear key: speed =
+// the chord's slope, influence 16.67 %, so its handle sits a SIXTH of
+// the way along the chord. Checked against AE's own valueAtTime by
+// PostPost's ease_check (max error 3e-12 over 136,800 samples); the old
+// "a third along the chord" guess put the preview up to 3.5 % off.
+// The comp is exact regardless (AE draws it from the baked keys); only
+// the panel preview leans on this.
+inline constexpr double kLinearKeyInfluence = 1.0 / 6.0;
 inline double HitValue(double local, double attack, double duration,
                        double hold, HitEase ease = {})
 {
@@ -107,14 +111,16 @@ inline double HitValue(double local, double attack, double duration,
 
     if (local < att) {                                       // rising
         if (ease.in_inf <= 0.0) return local / att;
-        return detail::BezierY(local, 0.0, 0.0, att / 3.0, 1.0 / 3.0,
+        return detail::BezierY(local, 0.0, 0.0,
+                               att * kLinearKeyInfluence, kLinearKeyInfluence,
                                att * (1.0 - ease.in_inf), 1.0, att, 1.0);
     }
     if (local < att + held) return 1.0;                      // holding
     const double f0 = att + held;                            // falling
     if (ease.out_inf <= 0.0) return (total - local) / fall;
     return detail::BezierY(local, f0, 1.0, f0 + fall * ease.out_inf, 1.0,
-                           f0 + fall * 2.0 / 3.0, 1.0 / 3.0, total, 0.0);
+                           f0 + fall * (1.0 - kLinearKeyInfluence),
+                           kLinearKeyInfluence, total, 0.0);
 }
 
 // A light firing every `period` frames from `phase`: each firing plays

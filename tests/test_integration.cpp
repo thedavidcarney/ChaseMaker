@@ -136,8 +136,8 @@ TEST(curtains_generates_a_pack_with_distinct_stage_orders)
     const Chase* ltr = nullptr;
     const Chase* btt = nullptr;
     for (const auto& c : st->chases) {
-        if (c.name == "Left to Right") ltr = &c;
-        if (c.name == "Bottom to Top") btt = &c;
+        if (c.name == "LR") ltr = &c;
+        if (c.name == "BT") btt = &c;
     }
     CHECK(ltr != nullptr);
     CHECK(btt != nullptr);
@@ -207,7 +207,7 @@ TEST(neon_per_tag_pack_scopes_to_that_tag)
     const Chase& c = st->chases[before];
     // The plain template name, whatever collision suffix it picked up —
     // the scope narrows the MEMBERSHIP, it does not rename the chase.
-    CHECK(c.name.find("Left to Right") == 0);
+    CHECK(c.name.find("LR") == 0);
     CHECK_EQ((int)c.tag_filter.size(), 1);
     int members = 0;
     for (const auto& s : c.stages) members += (int)s.members.size();
@@ -248,10 +248,12 @@ TEST(neon_pack_timing_is_fitted_to_the_real_scene)
                                 + c.timing.duration;
             CHECK(total > c.timing.duration);
         } else {
-            // Stills, so the sweep is fitted to the 4-second default.
-            const float total = (c.stages.size() - 1) * c.timing.step_duration
-                                + c.timing.duration;
-            CHECK_NEAR(total, 4.0 * 30.0, 2.0);
+            // Stills: a seamless loop of stages * offset, the offset
+            // being Hit 30's default whatever the scene's light count.
+            CHECK(c.loops);
+            CHECK_NEAR(c.timing.step_duration, 3.0, 1e-3);
+            CHECK_EQ(ChaseLoopFrames(c, *st, 30.f),
+                     (int)c.stages.size() * 3);
         }
     }
 }

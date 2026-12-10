@@ -51,9 +51,9 @@ TEST(pack_creates_the_five_standard_chases)
 
     CHECK_EQ(n, 5);
     CHECK_EQ((int)st->chases.size(), 5);
-    CHECK(FindChase(*st, "Left to Right") != nullptr);
-    CHECK(FindChase(*st, "Bottom to Top") != nullptr);
-    CHECK(FindChase(*st, "Center Out") != nullptr);
+    CHECK(FindChase(*st, "LR") != nullptr);
+    CHECK(FindChase(*st, "BT") != nullptr);
+    CHECK(FindChase(*st, "CO") != nullptr);
     CHECK(FindChase(*st, "3 Step Chase") != nullptr);
     CHECK(FindChase(*st, "Random") != nullptr);
 }
@@ -72,7 +72,7 @@ TEST(pack_bottom_to_top_sorts_up_the_frame)
 {
     auto st = MakeState(12);
     GenerateStandardPack(*st, {}, 30.f);
-    const Chase* c = FindChase(*st, "Bottom to Top");
+    const Chase* c = FindChase(*st, "BT");
     CHECK(c != nullptr);
     if (!c) return;
     CHECK_EQ((int)c->sort_mode, (int)SortMode::CentroidY);
@@ -84,7 +84,7 @@ TEST(pack_center_out_and_three_step_keep_their_staging)
     auto st = MakeState(12);
     GenerateStandardPack(*st, {}, 30.f);
 
-    const Chase* co = FindChase(*st, "Center Out");
+    const Chase* co = FindChase(*st, "CO");
     CHECK(co != nullptr);
     if (co) CHECK(co->symmetric_pairs);
 
@@ -128,7 +128,7 @@ TEST(pack_scoped_to_a_tag_filters_to_it)
 
     CHECK_EQ(n, 5);
     CHECK_EQ((int)st->chases.size(), 5);
-    const Chase* c = FindChase(*st, "Left to Right");
+    const Chase* c = FindChase(*st, "LR");
     CHECK(c != nullptr);
     if (!c) return;
     CHECK_EQ((int)c->tag_filter.size(), 1);
@@ -146,7 +146,7 @@ TEST(a_scoped_pack_still_uses_the_plain_template_names)
 {
     auto st = MakeTaggedState();
     GenerateStandardPack(*st, { 1u }, 30.f);
-    for (const char* n : { "Left to Right", "Bottom to Top", "Center Out",
+    for (const char* n : { "LR", "BT", "CO",
                            "3 Step Chase", "Random" }) {
         CHECK(FindChase(*st, n) != nullptr);
     }
@@ -156,7 +156,7 @@ TEST(pack_scene_wide_uses_every_light)
 {
     auto st = MakeTaggedState();
     GenerateStandardPack(*st, {}, 30.f);
-    const Chase* c = FindChase(*st, "Left to Right");
+    const Chase* c = FindChase(*st, "LR");
     CHECK(c != nullptr);
     if (!c) return;
     CHECK(c->tag_filter.empty());
@@ -175,7 +175,7 @@ TEST(several_tags_make_one_pack_from_their_union)
 
     CHECK_EQ(n, 5);
     CHECK_EQ((int)st->chases.size(), 5);
-    const Chase* c = FindChase(*st, "Left to Right");
+    const Chase* c = FindChase(*st, "LR");
     CHECK(c != nullptr);
     if (!c) return;
     CHECK_EQ((int)c->tag_filter.size(), 2);
@@ -212,8 +212,8 @@ TEST(pack_generated_twice_disambiguates_names)
     GenerateStandardPack(*st, {}, 30.f);
 
     CHECK_EQ((int)st->chases.size(), 10);
-    CHECK(FindChase(*st, "Left to Right") != nullptr);
-    CHECK(FindChase(*st, "Left to Right 2") != nullptr);
+    CHECK(FindChase(*st, "LR") != nullptr);
+    CHECK(FindChase(*st, "LR 2") != nullptr);
 }
 
 TEST(pack_chase_ids_are_unique)
@@ -237,7 +237,7 @@ TEST(pack_sweep_timing_is_fitted_to_the_scene_not_left_at_defaults)
     st->sources[0].animation   = true;
     GenerateStandardPack(*st, {}, 30.f);
 
-    const Chase* c = FindChase(*st, "Left to Right");
+    const Chase* c = FindChase(*st, "LR");
     CHECK(c != nullptr);
     if (!c) return;
     // Loop mode: the scene's 120-frame loop divided by 60 lights.
@@ -248,28 +248,59 @@ TEST(pack_sweep_timing_is_fitted_to_the_scene_not_left_at_defaults)
     CHECK_NEAR(c->timing.attack, 5.0, 1e-3);
 }
 
-// The knob for a sweep is how long the clip runs; adding lights
-// tightens the spacing instead of dragging the chase out.
-TEST(pack_sweeps_keep_their_clip_length_whatever_the_light_count)
+// Sweeps loop seamlessly on a still scene (David, 2026-12-10), and the
+// knob is the OFFSET: the same frames-until-next-light on 8 lights or
+// 80, so the loop grows with the rig instead of the spacing shrinking.
+TEST(pack_sweeps_loop_on_the_same_offset_whatever_the_light_count)
 {
-    auto few = MakeState(10);
+    auto few = MakeState(8);
     auto many = MakeState(80);
     GenerateStandardPack(*few, {}, 30.f);
     GenerateStandardPack(*many, {}, 30.f);
 
-    const Chase* a = FindChase(*few, "Left to Right");
-    const Chase* b = FindChase(*many, "Left to Right");
-    CHECK(a != nullptr);
-    CHECK(b != nullptr);
-    if (!a || !b) return;
-    CHECK(b->timing.step_duration < a->timing.step_duration);
+    for (const char* n : { "LR", "BT", "CO" }) {
+        const Chase* a = FindChase(*few, n);
+        const Chase* b = FindChase(*many, n);
+        CHECK(a != nullptr);
+        CHECK(b != nullptr);
+        if (!a || !b) continue;
+        CHECK(a->loops);
+        CHECK(b->loops);
+        CHECK(IsLoopingSweep(*a));
+        // Hit 30 is the default hit; its default offset is 3 f.
+        CHECK_NEAR(a->timing.step_duration, 3.0, 1e-3);
+        CHECK_NEAR(b->timing.step_duration, 3.0, 1e-3);
+        CHECK_EQ(ChaseLoopFrames(*a, *few, 30.f),
+                 (int)a->stages.size() * 3);
+        CHECK_EQ(ChaseLoopFrames(*b, *many, 30.f),
+                 (int)b->stages.size() * 3);
+    }
+    // 3 Step and Random are untouched by the sweep rule.
+    const Chase* s3 = FindChase(*few, "3 Step Chase");
+    CHECK(s3 != nullptr);
+    if (s3) {
+        CHECK(!IsLoopingSweep(*s3));
+        CHECK_NEAR(s3->timing.step_duration, kDefaultChunkStepFrames, 1e-3);
+    }
+}
 
-    const float ta = (a->stages.size() - 1) * a->timing.step_duration
-                     + a->timing.duration;
-    const float tb = (b->stages.size() - 1) * b->timing.step_duration
-                     + b->timing.duration;
-    CHECK_NEAR(ta, tb, 1.5);
-    CHECK_NEAR(ta, 4.0 * 30.0, 1.5);          // the 4-second default
+// David's per-hit defaults, and the idiot-proof range: whole frames,
+// 1 .. 75% of the hit.
+TEST(sweep_offset_defaults_and_range_follow_the_hit)
+{
+    const float want[kHitPresetCount] = { 3.f, 3.f, 8.f, 12.f };
+    for (int i = 0; i < kHitPresetCount; ++i) {
+        ChaseTiming t;
+        ApplyHitPreset(t, i);
+        CHECK_NEAR(DefaultSweepOffset(t), want[i], 1e-3);
+    }
+    CHECK_NEAR(SweepOffsetMax(15.f), 11.0, 1e-3);
+    CHECK_NEAR(SweepOffsetMax(30.f), 22.0, 1e-3);
+    CHECK_NEAR(SweepOffsetMax(60.f), 45.0, 1e-3);
+    CHECK_NEAR(SweepOffsetMax(90.f), 67.0, 1e-3);
+    CHECK_NEAR(ClampSweepOffset(0.f, 30.f), 1.0, 1e-3);
+    CHECK_NEAR(ClampSweepOffset(2.4f, 30.f), 2.0, 1e-3);
+    CHECK_NEAR(ClampSweepOffset(40.f, 30.f), 22.0, 1e-3);
 }
 
 // 3 Step is three chunks whatever the light count, and its spacing is

@@ -9,6 +9,7 @@
 #include "test_harness.h"
 #include "test_helpers.h"
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -228,5 +229,37 @@ TEST(cross_source_order_agrees_with_within_source_order)
     CHECK_EQ((int)a.size(), (int)b.size());
     for (size_t i = 0; i < a.size() && i < b.size(); ++i) {
         CHECK_NEAR(a[i], b[i], 1e-6);
+    }
+}
+
+// Staging is ONE list across every source (David, 2026-12-10): two
+// multilayer sources whose lights interleave on screen must interleave
+// in the ranking, not sit in two blocks.
+TEST(staging_ranks_interleave_lights_from_different_sources)
+{
+    auto st = std::make_unique<PanelState>();
+    const float xs[2][3] = { { 0.1f, 0.5f, 0.9f }, { 0.3f, 0.7f, 0.95f } };
+    for (int s = 0; s < 2; ++s) {
+        Source src;
+        src.source_id = (uint32_t)(s + 1);
+        for (int i = 0; i < 3; ++i) {
+            LayerInfo L;
+            L.display_name = "L" + std::to_string(s) + std::to_string(i);
+            L.fnv1a_hash = FNV1a32(L.display_name);
+            L.cx = L.cx_hot = L.peak_x = xs[s][i];
+            src.layers.push_back(L);
+        }
+        st->sources.push_back(std::move(src));
+    }
+    SortAllSources(*st, SortMode::HotspotX, false, 0);
+
+    std::vector<std::pair<int, float>> ranked;
+    for (const auto& src : st->sources)
+        for (const auto& L : src.layers)
+            ranked.emplace_back(L.staging_rank, L.cx_hot);
+    std::sort(ranked.begin(), ranked.end());
+    for (size_t i = 0; i < ranked.size(); ++i) {
+        CHECK_EQ(ranked[i].first, (int)i);
+        if (i) CHECK(ranked[i - 1].second <= ranked[i].second);
     }
 }
